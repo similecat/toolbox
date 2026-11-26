@@ -19,7 +19,7 @@
         }
 
         .container {
-            max-width: 800px;
+            max-width: 820px;
             margin: 0 auto;
         }
 
@@ -161,17 +161,30 @@
 
         .job-item {
             display: flex;
-            align-items: center;
-            justify-content: space-between;
+            flex-direction: column;
             padding: 15px;
             border: 1px solid #eee;
-            border-radius: 8px;
-            margin-bottom: 10px;
-            transition: background-color 0.2s;
+            border-radius: 10px;
+            margin-bottom: 12px;
+            transition: background-color 0.2s, border-color 0.2s, box-shadow 0.2s;
         }
 
         .job-item:hover {
-            background-color: #f9f9f9;
+            background-color: #fafafa;
+        }
+
+        .job-item.is-active-audio {
+            border-color: #c5cdf8;
+            background-color: #f8f9ff;
+            box-shadow: 0 4px 14px rgba(102, 126, 234, 0.12);
+        }
+
+        .job-main-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 14px;
+            width: 100%;
         }
 
         .job-info {
@@ -225,11 +238,40 @@
         .job-actions {
             display: flex;
             align-items: center;
-            gap: 10px;
+            gap: 8px;
+            flex-shrink: 0;
+        }
+
+        .btn-play {
+            padding: 8px 14px;
+            background: linear-gradient(135deg, #667eea, #764ba2);
+            color: white;
+            border: none;
+            border-radius: 6px;
+            font-size: 0.9rem;
+            font-weight: 500;
+            cursor: pointer;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+            min-width: 88px;
+            transition: transform 0.2s, box-shadow 0.2s, opacity 0.2s;
+        }
+
+        .btn-play:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.35);
+        }
+
+        .btn-play.is-playing {
+            background: linear-gradient(135deg, #4f46e5, #6d28d9);
+            box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.22);
         }
 
         .btn-download {
-            padding: 8px 16px;
+            padding: 8px 14px;
             background: linear-gradient(135deg, #28a745, #20c997);
             color: white;
             border: none;
@@ -238,6 +280,10 @@
             font-weight: 500;
             cursor: pointer;
             text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
             transition: transform 0.2s;
         }
 
@@ -246,7 +292,7 @@
         }
 
         .btn-delete {
-            padding: 8px 16px;
+            padding: 8px 14px;
             background: linear-gradient(135deg, #dc3545, #c82333);
             color: white;
             border: none;
@@ -264,7 +310,7 @@
         }
 
         .btn-retry {
-            padding: 8px 16px;
+            padding: 8px 14px;
             background: linear-gradient(135deg, #fd7e14, #e8590c);
             color: white;
             border: none;
@@ -296,6 +342,186 @@
             background: #5a6268;
         }
 
+        /* Inline Audio Player Drawer */
+        .job-player-drawer {
+            display: none;
+            margin-top: 12px;
+            padding: 11px 13px;
+            background: linear-gradient(135deg, #f3f5ff 0%, #f7f4fc 100%);
+            border: 1px solid #dce1fb;
+            border-radius: 9px;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .job-player-drawer.is-open {
+            display: flex;
+        }
+
+        .player-controls-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+        }
+
+        .player-transport {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+
+        .player-icon-btn {
+            border: 1px solid #d4daf7;
+            background: white;
+            color: #434190;
+            border-radius: 6px;
+            padding: 5px 9px;
+            font-size: 0.8rem;
+            font-weight: 600;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            transition: background 0.15s, border-color 0.15s, transform 0.1s;
+        }
+
+        .player-icon-btn:hover {
+            background: #eef1ff;
+            border-color: #667eea;
+        }
+
+        .player-icon-btn:active {
+            transform: scale(0.97);
+        }
+
+        .player-icon-btn.primary-toggle {
+            background: linear-gradient(135deg, #667eea, #764ba2);
+            color: white;
+            border-color: transparent;
+            min-width: 34px;
+            height: 32px;
+            font-size: 0.9rem;
+        }
+
+        .player-icon-btn.primary-toggle:hover {
+            opacity: 0.93;
+        }
+
+        .player-timeline {
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            flex: 1;
+            min-width: 0;
+        }
+
+        .player-time {
+            font-size: 0.78rem;
+            font-variant-numeric: tabular-nums;
+            color: #4a5568;
+            white-space: nowrap;
+            min-width: 38px;
+        }
+
+        .player-time.total {
+            color: #718096;
+        }
+
+        .player-seek {
+            -webkit-appearance: none;
+            appearance: none;
+            flex: 1;
+            height: 6px;
+            border-radius: 999px;
+            background: linear-gradient(to right, #667eea 0%, #667eea var(--seek-pct, 0%), #d8dcf0 var(--seek-pct, 0%), #d8dcf0 100%);
+            outline: none;
+            cursor: pointer;
+            min-width: 70px;
+        }
+
+        .player-seek::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: #5a67d8;
+            border: 2px solid #ffffff;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+            cursor: pointer;
+            transition: transform 0.12s;
+        }
+
+        .player-seek::-webkit-slider-thumb:hover {
+            transform: scale(1.15);
+        }
+
+        .player-seek::-moz-range-thumb {
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: #5a67d8;
+            border: 2px solid #ffffff;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+            cursor: pointer;
+        }
+
+        .player-extras {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+
+        .player-speed-select {
+            width: auto;
+            padding: 4px 7px;
+            border: 1px solid #d4daf7;
+            border-radius: 6px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: #434190;
+            background: white;
+            cursor: pointer;
+        }
+
+        .player-speed-select:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+
+        .player-close-btn {
+            border: none;
+            background: transparent;
+            color: #718096;
+            font-size: 0.9rem;
+            padding: 4px 6px;
+            border-radius: 5px;
+            cursor: pointer;
+            line-height: 1;
+        }
+
+        .player-close-btn:hover {
+            background: rgba(0, 0, 0, 0.06);
+            color: #2d3748;
+        }
+
+        .player-error-msg {
+            display: none;
+            font-size: 0.8rem;
+            color: #c53030;
+            background: #fff5f5;
+            border: 1px solid #feb2b2;
+            border-radius: 6px;
+            padding: 6px 10px;
+        }
+
+        .player-error-msg.is-visible {
+            display: block;
+        }
+
         .empty-state {
             text-align: center;
             padding: 30px;
@@ -312,6 +538,12 @@
             animation: spin 0.8s linear infinite;
             margin-right: 5px;
             vertical-align: middle;
+        }
+
+        .spinner.spinner-light {
+            border-color: rgba(255, 255, 255, 0.38);
+            border-top-color: #ffffff;
+            margin-right: 0;
         }
 
         @keyframes spin {
@@ -334,7 +566,7 @@
         }
 
         /* Mobile-friendly responsive styles */
-        @media (max-width: 600px) {
+        @media (max-width: 640px) {
             body {
                 padding: 20px 10px;
             }
@@ -352,10 +584,13 @@
             }
 
             .job-item {
+                padding: 12px;
+            }
+
+            .job-main-row {
                 flex-direction: column;
                 align-items: flex-start;
                 gap: 10px;
-                padding: 12px;
             }
 
             .job-info {
@@ -384,11 +619,27 @@
                 gap: 8px;
             }
 
-            .btn-download, .btn-delete {
+            .btn-play, .btn-download, .btn-delete, .btn-retry {
                 flex: 1;
                 text-align: center;
-                padding: 10px 12px;
+                padding: 10px 10px;
                 font-size: 0.85rem;
+                min-width: 82px;
+            }
+
+            .player-controls-row {
+                flex-wrap: wrap;
+                gap: 8px;
+            }
+
+            .player-timeline {
+                order: -1;
+                width: 100%;
+                flex-basis: 100%;
+            }
+
+            .player-transport {
+                flex: 1;
             }
 
             .header-actions {
@@ -457,7 +708,7 @@
         <div class="card">
             <h1>🎙️ Text to Voice</h1>
             <p class="description">
-                Submit text in English or Chinese for voice generation. Your job will be processed and you can download the audio when ready.
+                Submit text in English or Chinese for voice generation. Once completed, play the audio online or download it with one click.
             </p>
 
             {% if error %}
@@ -471,7 +722,7 @@
             <form method="POST" action="/tts/submit" onsubmit="return submitForm()">
                 <div class="form-group">
                     <label for="text">Your Text</label>
-                    <textarea id="text" name="text" placeholder="Enter text to convert to speech..." 
+                    <textarea id="text" name="text" placeholder="Enter text to convert to speech..."
                               maxlength="5000" oninput="updateCharCount()" required></textarea>
                     <div class="char-count"><span id="charCount">0</span> / 5000 characters</div>
                 </div>
@@ -492,7 +743,7 @@
         <div class="card">
             <div class="header-actions">
                 <h2>📋 Your Jobs</h2>
-                <button class="btn-refresh" onclick="refreshJobs()">↻ Refresh</button>
+                <button class="btn-refresh" onclick="refreshJobs({ silent: false })">↻ Refresh</button>
             </div>
             <ul class="job-list" id="jobList">
                 <li class="empty-state">Loading jobs...</li>
@@ -501,6 +752,27 @@
     </div>
 
     <script>
+        // Persistent single Audio controller (lives outside DOM refreshes so polling never cuts off playback)
+        const audioEl = new Audio();
+        audioEl.preload = 'none';
+
+        const playerState = {
+            activeJobId: null,
+            openJobId: null,
+            isPlaying: false,
+            isLoading: false,
+            isScrubbing: false,
+            currentTime: 0,
+            duration: 0,
+            playbackRate: 1.0,
+            muted: false,
+            errorMsg: ''
+        };
+
+        let jobsById = new Map();
+        let hasLoadedOnce = false;
+        let hadActiveJobs = false;
+
         function updateCharCount() {
             const textarea = document.getElementById('text');
             const charCount = document.getElementById('charCount');
@@ -508,12 +780,25 @@
         }
 
         function submitForm() {
-            return true; // Form will submit normally via POST
+            return true;
         }
 
         function formatDateTime(isoString) {
             const date = new Date(isoString);
             return date.toLocaleString();
+        }
+
+        function formatDuration(sec) {
+            if (!Number.isFinite(sec) || sec < 0) {
+                return '--:--';
+            }
+            const total = Math.floor(sec);
+            const hrs = Math.floor(total / 3600);
+            const mins = Math.floor((total % 3600) / 60);
+            const secs = total % 60;
+            const mm = String(mins).padStart(2, '0');
+            const ss = String(secs).padStart(2, '0');
+            return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
         }
 
         function getStatusClass(status) {
@@ -536,9 +821,502 @@
             return icons[status] || '⏳';
         }
 
-        async function refreshJobs() {
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text == null ? '' : String(text);
+            return div.innerHTML;
+        }
+
+        function getPlayUrl(job) {
+            return job.play_url || `/tts/play/${encodeURIComponent(job.id)}`;
+        }
+
+        function getDownloadUrl(job) {
+            return job.download_url || `/tts/download/${encodeURIComponent(job.id)}`;
+        }
+
+        function setupMediaSession(job) {
+            if (!('mediaSession' in navigator) || !job) {
+                return;
+            }
+            try {
+                if (typeof MediaMetadata !== 'undefined') {
+                    navigator.mediaSession.metadata = new MediaMetadata({
+                        title: job.text || 'Synthesized Voice',
+                        artist: `Toolbox Text to Voice (${(job.language || 'en').toUpperCase()})`,
+                        album: 'Web Toolbox'
+                    });
+                }
+                navigator.mediaSession.setActionHandler('play', () => {
+                    if (playerState.activeJobId) {
+                        audioEl.play().catch(() => {});
+                    }
+                });
+                navigator.mediaSession.setActionHandler('pause', () => {
+                    audioEl.pause();
+                });
+                navigator.mediaSession.setActionHandler('seekbackward', (details) => {
+                    skipSeconds(-(details && details.seekOffset ? details.seekOffset : 10));
+                });
+                navigator.mediaSession.setActionHandler('seekforward', (details) => {
+                    skipSeconds(details && details.seekOffset ? details.seekOffset : 10);
+                });
+                navigator.mediaSession.setActionHandler('seekto', (details) => {
+                    if (details && Number.isFinite(details.seekTime)) {
+                        audioEl.currentTime = Math.max(0, details.seekTime);
+                    }
+                });
+            } catch (_) {
+                // Ignore unsupported MediaSession actions on older browsers
+            }
+        }
+
+        function stopAndResetAudio(closeDrawer = true) {
+            audioEl.pause();
+            audioEl.removeAttribute('src');
+            audioEl.load();
+            const prevJobId = playerState.openJobId || playerState.activeJobId;
+            playerState.activeJobId = null;
+            if (closeDrawer) {
+                playerState.openJobId = null;
+            }
+            playerState.isPlaying = false;
+            playerState.isLoading = false;
+            playerState.isScrubbing = false;
+            playerState.currentTime = 0;
+            playerState.duration = 0;
+            playerState.errorMsg = '';
+            if (prevJobId) {
+                syncJobPlayerDOM(prevJobId);
+            }
+        }
+
+        async function togglePlayJob(jobId) {
+            const job = jobsById.get(jobId);
+            if (!job || job.status !== 'completed') {
+                return;
+            }
+
+            // Same job already loaded: toggle play / pause
+            if (playerState.activeJobId === jobId && audioEl.getAttribute('src')) {
+                playerState.openJobId = jobId;
+                playerState.errorMsg = '';
+                if (audioEl.paused) {
+                    try {
+                        await audioEl.play();
+                    } catch (err) {
+                        handlePlaybackError(jobId, err);
+                    }
+                } else {
+                    audioEl.pause();
+                }
+                syncJobPlayerDOM(jobId);
+                return;
+            }
+
+            // Switching from another job: clean up previous row UI first
+            const prevJobId = playerState.openJobId || playerState.activeJobId;
+            audioEl.pause();
+
+            playerState.activeJobId = jobId;
+            playerState.openJobId = jobId;
+            playerState.isPlaying = false;
+            playerState.isLoading = true;
+            playerState.isScrubbing = false;
+            playerState.currentTime = 0;
+            playerState.duration = 0;
+            playerState.errorMsg = '';
+
+            if (prevJobId && prevJobId !== jobId) {
+                syncJobPlayerDOM(prevJobId);
+            }
+
+            audioEl.src = getPlayUrl(job);
+            audioEl.playbackRate = playerState.playbackRate;
+            audioEl.muted = playerState.muted;
+            setupMediaSession(job);
+            syncJobPlayerDOM(jobId);
+
+            try {
+                await audioEl.play();
+            } catch (err) {
+                if (err && err.name === 'AbortError') {
+                    return;
+                }
+                await handlePlaybackError(jobId, err);
+            }
+        }
+
+        async function handlePlaybackError(jobId, _err) {
+            if (playerState.activeJobId !== jobId) {
+                return;
+            }
+            playerState.isPlaying = false;
+            playerState.isLoading = false;
+            try {
+                const probe = await fetch(`/api/tts/job/${encodeURIComponent(jobId)}`, { method: 'GET' });
+                if (probe.status === 401) {
+                    window.location.href = '/login?next=/text-to-voice';
+                    return;
+                }
+                if (probe.status === 404) {
+                    playerState.errorMsg = 'Audio file or job was not found.';
+                    syncJobPlayerDOM(jobId);
+                    return;
+                }
+            } catch (_) {
+                // Network offline fallback message below
+            }
+            playerState.errorMsg = 'Unable to stream audio. Check your connection or use Download.';
+            syncJobPlayerDOM(jobId);
+        }
+
+        function skipSeconds(deltaSec) {
+            if (!playerState.activeJobId) {
+                return;
+            }
+            const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : Infinity;
+            const nextTime = Math.min(Math.max(0, (audioEl.currentTime || 0) + deltaSec), dur);
+            audioEl.currentTime = nextTime;
+            playerState.currentTime = nextTime;
+            syncJobPlayerDOM(playerState.activeJobId);
+        }
+
+        function setPlaybackSpeed(rateValue) {
+            const parsed = parseFloat(rateValue);
+            if (!Number.isFinite(parsed) || parsed <= 0) {
+                return;
+            }
+            playerState.playbackRate = parsed;
+            audioEl.playbackRate = parsed;
+            if (playerState.openJobId) {
+                syncJobPlayerDOM(playerState.openJobId);
+            }
+        }
+
+        function toggleMute() {
+            playerState.muted = !playerState.muted;
+            audioEl.muted = playerState.muted;
+            if (playerState.openJobId) {
+                syncJobPlayerDOM(playerState.openJobId);
+            }
+        }
+
+        // Bind global HTMLAudioElement lifecycle events
+        audioEl.addEventListener('loadstart', () => {
+            if (!playerState.activeJobId) return;
+            playerState.isLoading = true;
+            syncJobPlayerDOM(playerState.activeJobId);
+        });
+
+        audioEl.addEventListener('loadedmetadata', () => {
+            if (!playerState.activeJobId) return;
+            playerState.duration = Number.isFinite(audioEl.duration) ? audioEl.duration : 0;
+            playerState.isLoading = false;
+            syncJobPlayerDOM(playerState.activeJobId);
+        });
+
+        audioEl.addEventListener('canplay', () => {
+            if (!playerState.activeJobId) return;
+            playerState.isLoading = false;
+            if (Number.isFinite(audioEl.duration)) {
+                playerState.duration = audioEl.duration;
+            }
+            syncJobPlayerDOM(playerState.activeJobId);
+        });
+
+        audioEl.addEventListener('waiting', () => {
+            if (!playerState.activeJobId) return;
+            playerState.isLoading = true;
+            syncJobPlayerDOM(playerState.activeJobId);
+        });
+
+        audioEl.addEventListener('playing', () => {
+            if (!playerState.activeJobId) return;
+            playerState.isPlaying = true;
+            playerState.isLoading = false;
+            playerState.errorMsg = '';
+            audioEl.playbackRate = playerState.playbackRate;
+            syncJobPlayerDOM(playerState.activeJobId);
+        });
+
+        audioEl.addEventListener('pause', () => {
+            if (!playerState.activeJobId) return;
+            playerState.isPlaying = false;
+            playerState.isLoading = false;
+            syncJobPlayerDOM(playerState.activeJobId);
+        });
+
+        audioEl.addEventListener('timeupdate', () => {
+            if (!playerState.activeJobId || playerState.isScrubbing) return;
+            playerState.currentTime = audioEl.currentTime || 0;
+            if (Number.isFinite(audioEl.duration)) {
+                playerState.duration = audioEl.duration;
+            }
+            syncJobPlayerTimelineDOM(playerState.activeJobId);
+        });
+
+        audioEl.addEventListener('ended', () => {
+            if (!playerState.activeJobId) return;
+            playerState.isPlaying = false;
+            playerState.isLoading = false;
+            playerState.currentTime = 0;
+            audioEl.currentTime = 0;
+            syncJobPlayerDOM(playerState.activeJobId);
+        });
+
+        audioEl.addEventListener('error', () => {
+            if (!playerState.activeJobId) return;
+            handlePlaybackError(playerState.activeJobId, audioEl.error);
+        });
+
+        function buildJobItemMarkup(job) {
+            const safeId = escapeHtml(job.id);
+            const isCompleted = job.status === 'completed';
+            const downloadUrl = escapeHtml(getDownloadUrl(job));
+
+            return `
+                <div class="job-main-row">
+                    <div class="job-info">
+                        <div class="job-text" title="${escapeHtml(job.text)}">${escapeHtml(job.text)}</div>
+                        <div class="job-meta">
+                            <span class="job-status ${getStatusClass(job.status)}">${getStatusIcon(job.status)} ${escapeHtml(job.status)}</span>
+                            <span>${escapeHtml((job.language || '').toUpperCase())}</span>
+                            <span>• ${escapeHtml(formatDateTime(job.created_at))}</span>
+                        </div>
+                    </div>
+                    <div class="job-actions">
+                        ${isCompleted ? `
+                            <button type="button" class="btn-play" data-role="row-play-btn" onclick="togglePlayJob('${safeId}')">▶ Play</button>
+                            <a href="${downloadUrl}" class="btn-download">⬇ Download</a>
+                        ` : job.status === 'processing' ? `
+                            <span style="color: #667eea; font-size: 0.9rem;"><span class="spinner"></span> Processing...</span>
+                        ` : job.status === 'failed' ? `
+                            <button type="button" class="btn-retry" onclick="retryJob('${safeId}')">🔄 Retry</button>
+                        ` : ''}
+                        ${job.status !== 'processing' ? `
+                            <button type="button" class="btn-delete" onclick="deleteJob('${safeId}')">🗑 Delete</button>
+                        ` : ''}
+                    </div>
+                </div>
+                ${isCompleted ? `
+                <div class="job-player-drawer" data-role="player-drawer">
+                    <div class="player-controls-row">
+                        <div class="player-transport">
+                            <button type="button" class="player-icon-btn primary-toggle" data-role="drawer-play-btn" title="Play / Pause" onclick="togglePlayJob('${safeId}')">▶</button>
+                            <button type="button" class="player-icon-btn" title="Rewind 10 seconds" onclick="skipSeconds(-10)">↺ 10s</button>
+                            <button type="button" class="player-icon-btn" title="Forward 10 seconds" onclick="skipSeconds(10)">↻ 10s</button>
+                        </div>
+                        <div class="player-timeline">
+                            <span class="player-time elapsed" data-role="elapsed-time">00:00</span>
+                            <input type="range" class="player-seek" data-role="seek-slider" min="0" max="1000" value="0" step="1" aria-label="Seek audio position">
+                            <span class="player-time total" data-role="total-time">--:--</span>
+                        </div>
+                        <div class="player-extras">
+                            <select class="player-speed-select" data-role="speed-select" aria-label="Playback speed" onchange="setPlaybackSpeed(this.value)">
+                                <option value="0.75">0.75×</option>
+                                <option value="1">1.0×</option>
+                                <option value="1.25">1.25×</option>
+                                <option value="1.5">1.5×</option>
+                                <option value="2">2.0×</option>
+                            </select>
+                            <button type="button" class="player-icon-btn" data-role="mute-btn" title="Mute / Unmute" onclick="toggleMute()">🔊</button>
+                            <button type="button" class="player-close-btn" title="Close player" onclick="stopAndResetAudio(true)">✕</button>
+                        </div>
+                    </div>
+                    <div class="player-error-msg" data-role="player-error"></div>
+                </div>
+                ` : ''}
+            `;
+        }
+
+        function attachDrawerSliderEvents(li, jobId) {
+            const slider = li.querySelector('[data-role="seek-slider"]');
+            if (!slider || slider.dataset.bound === '1') {
+                return;
+            }
+            slider.dataset.bound = '1';
+
+            slider.addEventListener('input', () => {
+                if (playerState.activeJobId !== jobId) return;
+                playerState.isScrubbing = true;
+                const dur = playerState.duration;
+                if (dur > 0) {
+                    const ratio = Number(slider.value) / 1000;
+                    const previewSec = ratio * dur;
+                    playerState.currentTime = previewSec;
+                    slider.style.setProperty('--seek-pct', `${(ratio * 100).toFixed(2)}%`);
+                    const elapsedEl = li.querySelector('[data-role="elapsed-time"]');
+                    if (elapsedEl) {
+                        elapsedEl.textContent = formatDuration(previewSec);
+                    }
+                }
+            });
+
+            const commitScrub = () => {
+                if (playerState.activeJobId !== jobId || !playerState.isScrubbing) return;
+                const dur = playerState.duration;
+                playerState.isScrubbing = false;
+                if (dur > 0) {
+                    const targetSec = (Number(slider.value) / 1000) * dur;
+                    audioEl.currentTime = targetSec;
+                    playerState.currentTime = targetSec;
+                }
+                syncJobPlayerTimelineDOM(jobId);
+            };
+
+            slider.addEventListener('change', commitScrub);
+            slider.addEventListener('pointerup', commitScrub);
+        }
+
+        function syncJobPlayerTimelineDOM(jobId) {
+            const li = document.querySelector(`.job-item[data-job-id="${CSS.escape(jobId)}"]`);
+            if (!li) return;
+
+            const isCurrent = playerState.activeJobId === jobId;
+            const elapsed = isCurrent ? playerState.currentTime : 0;
+            const dur = isCurrent ? playerState.duration : 0;
+            const pct = dur > 0 ? Math.min(100, Math.max(0, (elapsed / dur) * 100)) : 0;
+
+            const elapsedEl = li.querySelector('[data-role="elapsed-time"]');
+            if (elapsedEl) {
+                elapsedEl.textContent = formatDuration(elapsed);
+            }
+            const totalEl = li.querySelector('[data-role="total-time"]');
+            if (totalEl) {
+                totalEl.textContent = dur > 0 ? formatDuration(dur) : '--:--';
+            }
+            const slider = li.querySelector('[data-role="seek-slider"]');
+            if (slider && !playerState.isScrubbing) {
+                slider.value = dur > 0 ? String(Math.round((pct / 100) * 1000)) : '0';
+                slider.style.setProperty('--seek-pct', `${pct.toFixed(2)}%`);
+            }
+        }
+
+        function syncJobPlayerDOM(jobId) {
+            const li = document.querySelector(`.job-item[data-job-id="${CSS.escape(jobId)}"]`);
+            if (!li) return;
+
+            const isOpen = playerState.openJobId === jobId;
+            const isCurrent = playerState.activeJobId === jobId;
+            const isPlaying = isCurrent && playerState.isPlaying;
+            const isLoading = isCurrent && playerState.isLoading;
+
+            li.classList.toggle('is-active-audio', isOpen || isPlaying);
+
+            const rowBtn = li.querySelector('[data-role="row-play-btn"]');
+            if (rowBtn) {
+                rowBtn.classList.toggle('is-playing', isPlaying);
+                if (isLoading) {
+                    rowBtn.innerHTML = '<span class="spinner spinner-light"></span> Loading';
+                } else if (isPlaying) {
+                    rowBtn.textContent = '⏸ Pause';
+                } else if (isCurrent && playerState.currentTime > 0) {
+                    rowBtn.textContent = '▶ Resume';
+                } else {
+                    rowBtn.textContent = '▶ Play';
+                }
+            }
+
+            const drawer = li.querySelector('[data-role="player-drawer"]');
+            if (drawer) {
+                drawer.classList.toggle('is-open', isOpen);
+            }
+
+            const drawerPlayBtn = li.querySelector('[data-role="drawer-play-btn"]');
+            if (drawerPlayBtn) {
+                if (isLoading) {
+                    drawerPlayBtn.innerHTML = '<span class="spinner spinner-light"></span>';
+                } else {
+                    drawerPlayBtn.textContent = isPlaying ? '⏸' : '▶';
+                }
+            }
+
+            const speedSel = li.querySelector('[data-role="speed-select"]');
+            if (speedSel) {
+                speedSel.value = String(playerState.playbackRate);
+            }
+
+            const muteBtn = li.querySelector('[data-role="mute-btn"]');
+            if (muteBtn) {
+                muteBtn.textContent = playerState.muted ? '🔇' : '🔊';
+            }
+
+            const errEl = li.querySelector('[data-role="player-error"]');
+            if (errEl) {
+                const msg = isCurrent ? playerState.errorMsg : '';
+                errEl.textContent = msg;
+                errEl.classList.toggle('is-visible', Boolean(msg));
+            }
+
+            syncJobPlayerTimelineDOM(jobId);
+        }
+
+        function renderJobs(jobs) {
             const jobList = document.getElementById('jobList');
-            jobList.innerHTML = '<li class="empty-state"><span class="spinner"></span> Loading jobs...</li>';
+            jobsById = new Map((jobs || []).map(j => [j.id, j]));
+
+            // If active job disappeared or is no longer completed, stop audio cleanly
+            if (playerState.activeJobId) {
+                const activeJob = jobsById.get(playerState.activeJobId);
+                if (!activeJob || activeJob.status !== 'completed') {
+                    stopAndResetAudio(true);
+                }
+            }
+
+            if (!jobs || jobs.length === 0) {
+                jobList.innerHTML = '<li class="empty-state">No jobs yet. Submit text above to create one.</li>';
+                return;
+            }
+
+            // Remove empty/loading placeholder rows
+            Array.from(jobList.querySelectorAll(':scope > li:not([data-job-id])')).forEach(el => el.remove());
+
+            // Index existing keyed job rows so polling never destroys active player state
+            const existingRows = new Map();
+            Array.from(jobList.querySelectorAll(':scope > li[data-job-id]')).forEach(li => {
+                existingRows.set(li.dataset.jobId, li);
+            });
+
+            jobs.forEach((job, idx) => {
+                const signature = `${job.status}|${job.updated_at || ''}|${job.language || ''}|${job.text || ''}`;
+                let li = existingRows.get(job.id);
+                if (!li) {
+                    li = document.createElement('li');
+                    li.className = 'job-item';
+                    li.dataset.jobId = job.id;
+                    li.dataset.signature = signature;
+                    li.innerHTML = buildJobItemMarkup(job);
+                    attachDrawerSliderEvents(li, job.id);
+                } else {
+                    existingRows.delete(job.id);
+                    if (li.dataset.signature !== signature) {
+                        li.dataset.signature = signature;
+                        li.innerHTML = buildJobItemMarkup(job);
+                        attachDrawerSliderEvents(li, job.id);
+                    }
+                }
+
+                const currentAtIdx = jobList.children[idx];
+                if (currentAtIdx !== li) {
+                    jobList.insertBefore(li, currentAtIdx || null);
+                }
+
+                if (job.status === 'completed') {
+                    syncJobPlayerDOM(job.id);
+                }
+            });
+
+            // Remove deleted rows
+            existingRows.forEach((li) => li.remove());
+        }
+
+        async function refreshJobs(options = { silent: false }) {
+            const silent = Boolean(options && options.silent);
+            const jobList = document.getElementById('jobList');
+            if (!hasLoadedOnce && !silent) {
+                jobList.innerHTML = '<li class="empty-state"><span class="spinner"></span> Loading jobs...</li>';
+            }
 
             try {
                 const response = await fetch('/api/tts/jobs');
@@ -547,44 +1325,14 @@
                     return;
                 }
                 const data = await response.json();
-
-                if (!data.jobs || data.jobs.length === 0) {
-                    jobList.innerHTML = '<li class="empty-state">No jobs yet. Submit text above to create one.</li>';
-                    return;
-                }
-
-                jobList.innerHTML = '';
-                data.jobs.forEach(job => {
-                    const li = document.createElement('li');
-                    li.className = 'job-item';
-                    li.innerHTML = `
-                        <div class="job-info">
-                            <div class="job-text" title="${escapeHtml(job.text)}">${escapeHtml(job.text)}</div>
-                            <div class="job-meta">
-                                <span class="job-status ${getStatusClass(job.status)}">${getStatusIcon(job.status)} ${job.status}</span>
-                                <span>${job.language.toUpperCase()}</span>
-                                <span>• ${formatDateTime(job.created_at)}</span>
-                            </div>
-                        </div>
-                        <div class="job-actions">
-                            ${job.status === 'completed' ? 
-                                `<a href="/tts/download/${job.id}" class="btn-download">⬇ Download</a>` :
-                                job.status === 'processing' ?
-                                `<span style="color: #667eea; font-size: 0.9rem;"><span class="spinner"></span> Processing...</span>` :
-                                job.status === 'failed' ?
-                                `<button class="btn-retry" onclick="retryJob('${job.id}')">🔄 Retry</button>` :
-                                ''
-                            }
-                            ${job.status !== 'processing' ? 
-                                `<button class="btn-delete" onclick="deleteJob('${job.id}')">🗑 Delete</button>` :
-                                ''
-                            }
-                        </div>
-                    `;
-                    jobList.appendChild(li);
-                });
+                hasLoadedOnce = true;
+                const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+                hadActiveJobs = jobs.some(j => j.status === 'pending' || j.status === 'processing');
+                renderJobs(jobs);
             } catch (error) {
-                jobList.innerHTML = '<li class="empty-state">Failed to load jobs. Please try again.</li>';
+                if (!hasLoadedOnce) {
+                    jobList.innerHTML = '<li class="empty-state">Failed to load jobs. Please try again.</li>';
+                }
                 console.error('Error loading jobs:', error);
             }
         }
@@ -595,13 +1343,15 @@
             }
 
             try {
-                const response = await fetch(`/api/tts/job/${jobId}`, {
+                const response = await fetch(`/api/tts/job/${encodeURIComponent(jobId)}`, {
                     method: 'DELETE'
                 });
 
                 if (response.ok) {
-                    // Successfully deleted, refresh the job list
-                    refreshJobs();
+                    if (playerState.activeJobId === jobId || playerState.openJobId === jobId) {
+                        stopAndResetAudio(true);
+                    }
+                    refreshJobs({ silent: true });
                 } else {
                     const errorData = await response.json();
                     alert(`Failed to delete job: ${errorData.error || 'Unknown error'}`);
@@ -618,13 +1368,12 @@
             }
 
             try {
-                const response = await fetch(`/api/tts/job/${jobId}/retry`, {
+                const response = await fetch(`/api/tts/job/${encodeURIComponent(jobId)}/retry`, {
                     method: 'POST'
                 });
 
                 if (response.ok) {
-                    // Successfully retried, refresh the job list
-                    refreshJobs();
+                    refreshJobs({ silent: true });
                 } else {
                     const errorData = await response.json();
                     alert(`Failed to retry job: ${errorData.error || 'Unknown error'}`);
@@ -635,30 +1384,13 @@
             }
         }
 
-        function escapeHtml(text) {
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
-        }
-
         // Load jobs on page load
-        document.addEventListener('DOMContentLoaded', refreshJobs);
+        document.addEventListener('DOMContentLoaded', () => refreshJobs({ silent: false }));
 
-        // Auto-refresh every 10 seconds if there are pending/processing jobs
-        setInterval(async () => {
-            try {
-                const response = await fetch('/api/tts/jobs');
-                if (response.status === 401) {
-                    window.location.href = '/login?next=/text-to-voice';
-                    return;
-                }
-                const data = await response.json();
-                const hasActiveJobs = data.jobs.some(j => j.status === 'pending' || j.status === 'processing');
-                if (hasActiveJobs) {
-                    refreshJobs();
-                }
-            } catch (e) {
-                // Silent fail for auto-refresh
+        // Poll silently every 10s while jobs are pending/processing (and render the final completion transition!)
+        setInterval(() => {
+            if (hadActiveJobs) {
+                refreshJobs({ silent: true });
             }
         }, 10000);
     </script>

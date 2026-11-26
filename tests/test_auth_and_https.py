@@ -361,6 +361,146 @@ class ToolboxAuthAndApiTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_tts_online_audio_playback_inline_and_byte_ranges(self):
+        api_key = job_db.DEFAULT_API_KEY
+
+        # Unauthenticated /tts/play/<id> redirects web browsers to /login and rejects invalid API keys with 401
+        unauth_web = self.client.get("/tts/play/nonexistent-id", base_url=self.https_base)
+        self.assertEqual(unauth_web.status_code, 302)
+        self.assertIn("/login", unauth_web.headers["Location"])
+
+        bad_key = self.client.get(
+            "/tts/play/nonexistent-id",
+            headers={"X-API-Key": "bad-key"},
+            base_url=self.https_base,
+        )
+        self.assertEqual(bad_key.status_code, 401)
+
+        # Create a TTS job
+        sub = self.client.post(
+            "/api/tts/submit",
+            json={"text": "Online audio playback test", "language": "en"},
+            headers={"X-API-Key": api_key},
+            base_url=self.https_base,
+        )
+        self.assertEqual(sub.status_code, 201)
+        job_id = sub.get_json()["job_id"]
+
+        # While pending, play_url/download_url are None and /tts/play/<job_id> returns 409 JSON
+        pending_list = self.client.get(
+            "/api/tts/jobs",
+            headers={"X-API-Key": api_key},
+            base_url=self.https_base,
+        ).get_json()["jobs"]
+        self.assertIsNone(pending_list[0]["play_url"])
+        self.assertIsNone(pending_list[0]["download_url"])
+
+        not_ready = self.client.get(
+            f"/tts/play/{job_id}",
+            headers={"X-API-Key": api_key},
+            base_url=self.https_base,
+        )
+        self.assertEqual(not_ready.status_code, 409)
+
+        # Register TTS worker and upload a 256-byte WAV payload
+        reg_resp = self.client.post(
+            "/api/services/register",
+            json={
+                "worker_id": "tts-play-test-worker",
+                "worker_name": "tts-play-worker",
+                "service_type": "tts",
+                "service_version": "1.2.0",
+            },
+            headers={"X-API-Key": api_key},
+            base_url=self.https_base,
+        )
+        self.assertEqual(reg_resp.status_code, 200)
+        worker_headers = {
+            "X-API-Key": api_key,
+            "X-Worker-Id": "tts-play-test-worker",
+            "X-Worker-Lease": reg_resp.get_json()["worker_lease_token"],
+        }
+
+        wav_payload = b"RIFF" + bytes(range(252))
+        up_resp = self.client.post(
+            f"/api/tts/job/{job_id}/result",
+            data={"audio": (io.BytesIO(wav_payload), "sample.wav")},
+            content_type="multipart/form-data",
+            headers=worker_headers,
+            base_url=self.https_base,
+        )
+        self.assertEqual(up_resp.status_code, 200)
+
+        # Completed job summary exposes play_url and download_url
+        done_list = self.client.get(
+            "/api/tts/jobs",
+            headers={"X-API-Key": api_key},
+            base_url=self.https_base,
+        ).get_json()["jobs"]
+        self.assertEqual(done_list[0]["play_url"], f"/tts/play/{job_id}")
+        self.assertEqual(done_list[0]["download_url"], f"/tts/download/{job_id}")
+
+        # Full inline stream returns 200, canonical audio/wav MIME, inline disposition, and Accept-Ranges: bytes
+        play_resp = self.client.get(
+            f"/tts/play/{job_id}",
+            headers={"X-API-Key": api_key},
+            base_url=self.https_base,
+        )
+        self.assertEqual(play_resp.status_code, 200)
+        self.assertEqual(play_resp.mimetype, "audio/wav")
+        self.assertIn("inline;", play_resp.headers.get("Content-Disposition", ""))
+        self.assertEqual(play_resp.headers.get("Accept-Ranges"), "bytes")
+        self.assertEqual(play_resp.data, wav_payload)
+        play_resp.close()
+
+        # Byte-range request (seeking in browser <audio>) returns 206 Partial Content with exact slice
+        range_resp = self.client.get(
+            f"/tts/play/{job_id}",
+            headers={"X-API-Key": api_key, "Range": "bytes=4-19"},
+            base_url=self.https_base,
+        )
+        self.assertEqual(range_resp.status_code, 206)
+        self.assertEqual(range_resp.headers.get("Content-Range"), f"bytes 4-19/{len(wav_payload)}")
+        self.assertEqual(range_resp.data, wav_payload[4:20])
+        range_resp.close()
+
+        # REST API /api/tts/job/<id>/play and Nginx X-Accel-Redirect preserve inline disposition
+        api_play = self.client.get(
+            f"/api/tts/job/{job_id}/play",
+            headers={"X-API-Key": api_key, "X-Nginx-Proxy": "1"},
+            base_url=self.https_base,
+        )
+        self.assertEqual(api_play.status_code, 200)
+        self.assertEqual(api_play.mimetype, "audio/wav")
+        self.assertTrue(api_play.headers["X-Accel-Redirect"].startswith("/internal-audio/"))
+        self.assertIn("inline;", api_play.headers.get("Content-Disposition", ""))
+
+        # Download route continues to serve Content-Disposition: attachment
+        dl_resp = self.client.get(
+            f"/tts/download/{job_id}",
+            headers={"X-API-Key": api_key, "X-Nginx-Proxy": "1"},
+            base_url=self.https_base,
+        )
+        self.assertEqual(dl_resp.status_code, 200)
+        self.assertIn("attachment;", dl_resp.headers.get("Content-Disposition", ""))
+
+        # Logged-in web user sees inline audio player controls on /text-to-voice
+        reg_user = self.client.post(
+            "/register",
+            data={
+                "email": "bo.yang@hotmail.com",
+                "password": "StrongPassword1!",
+                "confirm_password": "StrongPassword1!",
+            },
+            base_url=self.https_base,
+        )
+        self.assertEqual(reg_user.status_code, 302)
+        page_resp = self.client.get("/text-to-voice", base_url=self.https_base)
+        self.assertEqual(page_resp.status_code, 200)
+        html = page_resp.get_data(as_text=True)
+        self.assertIn("togglePlayJob", html)
+        self.assertIn("job-player-drawer", html)
+
 
 if __name__ == "__main__":
     unittest.main()

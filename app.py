@@ -174,10 +174,11 @@ def enforce_authentication():
             return render_template("login.html", error="Forbidden: Admin privileges required."), 403
         return None
 
-    # Download routes support both logged-in web users and API key clients
+    # Download & media playback routes support both logged-in web users and API key clients
     if (
         request.path == "/download-repo"
         or request.path.startswith("/tts/download/")
+        or request.path.startswith("/tts/play/")
         or request.path.startswith("/audio/")
     ):
         if g.current_user is not None or g.is_api_authenticated:
@@ -575,23 +576,51 @@ def _send_zip_and_cleanup(zip_path: str, temp_dir: str, repo: str):
 # Text-to-Voice: Web Routes & Audio Serving
 # ============================================================
 
-def _serve_audio_file(filepath: str):
+_AUDIO_MIME_BY_EXT = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/opus",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+}
+
+
+def _guess_audio_mime_type(filename: str) -> str:
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in _AUDIO_MIME_BY_EXT:
+        return _AUDIO_MIME_BY_EXT[ext]
+    guessed = mimetypes.guess_type(filename)[0]
+    if guessed == "audio/x-wav":
+        return "audio/wav"
+    return guessed or "audio/mpeg"
+
+
+def _serve_audio_file(filepath: str, *, inline: bool = False):
     """Serve an audio file via Nginx X-Accel-Redirect in production or send_file locally."""
     filename = os.path.basename(filepath)
-    mime_type = mimetypes.guess_type(filename)[0] or "audio/mpeg"
+    mime_type = _guess_audio_mime_type(filename)
+    disposition_type = "inline" if inline else "attachment"
 
     if request.headers.get("X-Nginx-Proxy") == "1":
         resp = Response(status=200, mimetype=mime_type)
         resp.headers["X-Accel-Redirect"] = f"/internal-audio/{filename}"
-        resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        resp.headers["Content-Disposition"] = f'{disposition_type}; filename="{filename}"'
         return resp
 
-    return send_file(
+    resp = send_file(
         filepath,
-        as_attachment=True,
+        as_attachment=not inline,
         download_name=filename,
         mimetype=mime_type,
+        conditional=True,
     )
+    resp.headers["Content-Disposition"] = f'{disposition_type}; filename="{filename}"'
+    resp.headers.setdefault("Accept-Ranges", "bytes")
+    return resp
 
 
 @app.route("/text-to-voice")
@@ -657,7 +686,23 @@ def tts_download(job_id):
     if not job["audio_path"] or not os.path.exists(job["audio_path"]):
         return render_template("text_to_voice.html", error="Audio file not found"), 404
 
-    return _serve_audio_file(job["audio_path"])
+    return _serve_audio_file(job["audio_path"], inline=False)
+
+
+@app.route("/tts/play/<job_id>", methods=["GET"])
+def tts_play(job_id):
+    """Authenticated inline audio stream for online browser playback."""
+    job = job_db.get_job(job_id)
+    if not job:
+        return jsonify({"error": "Job not found"}), 404
+
+    if job["status"] != "completed":
+        return jsonify({"error": "Job is not completed yet"}), 409
+
+    if not job["audio_path"] or not os.path.exists(job["audio_path"]):
+        return jsonify({"error": "Audio file not found"}), 404
+
+    return _serve_audio_file(job["audio_path"], inline=True)
 
 
 @app.route("/api/tts/job/<job_id>/download", methods=["GET"])
@@ -670,7 +715,21 @@ def tts_api_download(job_id):
         return jsonify({"error": "Job is not completed yet"}), 400
     if not job["audio_path"] or not os.path.exists(job["audio_path"]):
         return jsonify({"error": "Audio file not found"}), 404
-    return _serve_audio_file(job["audio_path"])
+    inline = request.args.get("inline") in ("1", "true")
+    return _serve_audio_file(job["audio_path"], inline=inline)
+
+
+@app.route("/api/tts/job/<job_id>/play", methods=["GET"])
+def tts_api_play(job_id):
+    """REST API inline audio stream."""
+    job = job_db.get_job(job_id)
+    if not job:
+        return jsonify({"error": "Job not found"}), 404
+    if job["status"] != "completed":
+        return jsonify({"error": "Job is not completed yet"}), 409
+    if not job["audio_path"] or not os.path.exists(job["audio_path"]):
+        return jsonify({"error": "Audio file not found"}), 404
+    return _serve_audio_file(job["audio_path"], inline=True)
 
 
 @app.route("/audio/<filename>")
@@ -683,7 +742,8 @@ def tts_audio_static(filename):
     if not os.path.exists(filepath):
         return "Audio file not found", 404
 
-    return _serve_audio_file(filepath)
+    inline = request.args.get("inline") in ("1", "true")
+    return _serve_audio_file(filepath, inline=inline)
 
 
 # ============================================================
@@ -693,6 +753,7 @@ def tts_audio_static(filename):
 def _serialize_tts_job_summaries(job_list):
     result = []
     for job in job_list:
+        is_completed = job["status"] == "completed"
         result.append({
             "id": job["id"],
             "text": job["text"][:100] + "..." if len(job["text"]) > 100 else job["text"],
@@ -700,6 +761,8 @@ def _serialize_tts_job_summaries(job_list):
             "status": job["status"],
             "created_at": job["created_at"],
             "updated_at": job["updated_at"],
+            "play_url": f"/tts/play/{job['id']}" if is_completed else None,
+            "download_url": f"/tts/download/{job['id']}" if is_completed else None,
         })
     return result
 

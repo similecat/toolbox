@@ -263,8 +263,9 @@ curl -k https://byang.japaneast.cloudapp.azure.com/api/tts/jobs \
 #### Upload Audio Result
 **POST** `/api/tts/job/<job_id>/result` — Multipart form data with `audio` file field (or `error` field).
 
-#### Download Completed Audio
-**GET** `/api/tts/job/<job_id>/download` (or `/tts/download/<job_id>`)
+#### Play or Download Completed Audio
+- **Online Playback (Inline + HTTP `Range` `206` Streaming)**: **GET** `/tts/play/<job_id>` (Web UI) or `/api/tts/job/<job_id>/play` (REST API)
+- **One-Click Download (`attachment`)**: **GET** `/api/tts/job/<job_id>/download` (or `/tts/download/<job_id>`)
 ```bash
 curl -k -L https://byang.japaneast.cloudapp.azure.com/api/tts/job/<job_id>/download \
   -H "X-API-Key: tbx-default-api-key-2026" \
