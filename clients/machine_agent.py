@@ -63,7 +63,8 @@ def _default_state_dir() -> Path:
         if base:
             return Path(base) / "Toolbox"
         return Path.home() / ".toolbox"
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
+    if sys.platform != "darwin" and hasattr(os, "geteuid") and os.geteuid() == 0:
+        # Root daemon keeps its own state dir so per-user agents don't share it.
         return Path("/var/lib/toolbox-agent")
     return Path.home() / ".toolbox"
 
@@ -473,6 +474,90 @@ class ToolboxDiscoveryClient:
 LINUX_UNIT_NAME = "toolbox-machine-agent.service"
 LINUX_UNIT_PATH = Path("/etc/systemd/system") / LINUX_UNIT_NAME
 WINDOWS_TASK_NAME = "ToolboxMachineAgent"
+MACOS_LABEL = "com.toolbox.machine-agent"
+MACOS_PLIST_PATH = Path("/Library/LaunchDaemons") / f"{MACOS_LABEL}.plist"
+MACOS_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LABEL}.plist"
+
+
+def _install_macos_launch_agent(args: argparse.Namespace, src_script: Path) -> int:
+    """Install a macOS launchd job.
+
+    Tries a system-level LaunchDaemon first (starts at boot, before any
+    login). If that fails (no root), falls back to a per-user LaunchAgent
+    (starts at login).
+    """
+    install_dir = Path("/Library/ToolboxAgent") if os.geteuid() == 0 else Path.home() / ".toolbox"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    dest_script = install_dir / "machine_agent.py"
+    if src_script != dest_script:
+        shutil.copy2(src_script, dest_script)
+
+    python_bin = "/usr/local/bin/python3" if Path("/usr/local/bin/python3").is_file() else sys.executable
+
+    cli = _build_agent_cli_args(args)
+    program_arguments = [python_bin, str(dest_script)] + cli
+
+    plist = {
+        "Label": MACOS_LABEL,
+        "ProgramArguments": program_arguments,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ProcessType": "Background",
+        "StandardOutPath": str(install_dir / "agent.out.log"),
+        "StandardErrorPath": str(install_dir / "agent.err.log"),
+        "EnvironmentVariables": {"TOOLBOX_API_KEY": args.api_key},
+        "SoftResourceLimits": {"NumberOfFiles": 4096},
+    }
+    if os.geteuid() == 0:
+        plist["UserName"] = "root"
+    else:
+        # Per-user agent: run as the current console user at login.
+        plist.pop("ProcessType", None)
+
+    import plistlib
+
+    plist_data = plistlib.dumps(plist)
+
+    if os.geteuid() == 0:
+        # System daemon: starts at boot with no login required.
+        plist_path = MACOS_PLIST_PATH
+        plist_path.write_bytes(plist_data)
+        os.chmod(plist_path, 0o644)
+        subprocess.run(
+            ["launchctl", "bootout", f"system/{MACOS_LABEL}"],
+            capture_output=True,
+        )
+        res = subprocess.run(
+            ["launchctl", "bootstrap", "system", str(plist_path)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            print(f"[ERROR] launchctl bootstrap failed: {res.stderr.strip()}", file=sys.stderr)
+            return 1
+        print(f"[OK] Installed and started LaunchDaemon '{MACOS_LABEL}' -> {plist_path}")
+    else:
+        # Per-user agent: run as the current console user at login.
+        plist_path = MACOS_AGENT_PATH
+        plist_path.write_bytes(plist_data)
+        subprocess.run(
+            ["launchctl", "bootout", f"gui/{os.getuid()}/{MACOS_LABEL}"],
+            capture_output=True,
+        )
+        res = subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            print(f"[ERROR] launchctl bootstrap failed: {res.stderr.strip()}", file=sys.stderr)
+            return 1
+        print(
+            f"[OK] Installed and started LaunchAgent '{MACOS_LABEL}' -> {plist_path}\n"
+            "[NOTE] Per-user agent (no root): it starts at login rather than at boot. "
+            "Re-run with sudo for a boot-time LaunchDaemon."
+        )
+    return 0
 
 
 def _build_agent_cli_args(args: argparse.Namespace) -> List[str]:
@@ -511,6 +596,9 @@ def _build_agent_cli_args(args: argparse.Namespace) -> List[str]:
 
 def install_background_service(args: argparse.Namespace) -> int:
     src_script = Path(__file__).resolve()
+
+    if sys.platform == "darwin":
+        return _install_macos_launch_agent(args, src_script)
 
     if os.name == "nt":
         install_dir = _default_state_dir()
