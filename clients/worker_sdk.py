@@ -42,6 +42,7 @@ DEFAULT_API_KEY = "tbx-default-api-key-2026"
 DEFAULT_HEARTBEAT_INTERVAL = 30
 DEFAULT_DISCOVERY_CACHE_TTL_SEC = 60.0
 CIRCUIT_BREAKER_COOLDOWN_SEC = 15.0
+_PUBLIC_IP_CACHE: Dict[str, Any] = {}
 
 
 # ============================================================
@@ -182,6 +183,38 @@ def discover_primary_ipv6() -> Optional[str]:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)
     return candidates[0][1]
+
+
+def discover_public_ip(timeout: float = 3.0, probe_urls: Optional[List[str]] = None) -> Optional[str]:
+    """Best-effort public egress IPv4 via zero-dependency HTTPS GET probes.
+
+    Probe order matters: some services answer over IPv6 with the machine's
+    global IPv6 (useless for an IPv4 public scope), so plain-IPv4 endpoints
+    come first. Results are cached process-wide (public egress IP is stable).
+    """
+    cached = _PUBLIC_IP_CACHE.get("ip")
+    if "checked" in _PUBLIC_IP_CACHE and cached is None:
+        return None
+    urls = probe_urls or (
+        "https://ipv4.icanhazip.com",
+        "https://api.ipify.org",
+        "https://ifconfig.co/ip",
+    )
+    for url in urls:
+        try:
+            ctx = ssl.create_default_context()
+            req = urllib.request.Request(url, headers={"User-Agent": "ToolboxWorker/1.0", "Accept": "text/plain"})
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                body = resp.read(64).decode("utf-8", errors="replace").strip()
+            ip = ipaddress.IPv4Address(body.splitlines()[0].strip())
+            if _is_usable_ipv4(str(ip)):
+                _PUBLIC_IP_CACHE["ip"] = str(ip)
+                _PUBLIC_IP_CACHE["checked"] = True
+                return str(ip)
+        except Exception:
+            continue
+    _PUBLIC_IP_CACHE["checked"] = True
+    return None
 
 
 def _utc_iso_now() -> str:
@@ -661,6 +694,7 @@ class ToolboxWorkerRuntime:
         self._hb_stop = threading.Event()
         self._hb_wake = threading.Event()
         self._hb_thread: Optional[threading.Thread] = None
+        self._caps_dirty = False
 
         self._control = _ControlPlaneClient(
             server_url=self.server_url,
@@ -729,6 +763,11 @@ class ToolboxWorkerRuntime:
                     if op not in ops:
                         ops.append(op)
                 self.capabilities["operations"] = ops
+            # Push capability changes to the server on the next heartbeat
+            # (e.g. live backend health / model list refreshes) instead of
+            # waiting for a natural status-change-triggered pulse.
+            self._caps_dirty = True
+            self._hb_wake.set()
 
     @contextlib.contextmanager
     def track_task(self, *, source: str = "queue", operation: str = "default") -> Iterator[None]:
@@ -996,6 +1035,30 @@ class ToolboxWorkerRuntime:
                     "api_prefix": "/peer/v1",
                 }
             )
+            # A loopback-only listener is still reachable on the LAN via the
+            # machine's primary addresses; advertise those scopes too.
+            loop_v4 = discover_primary_ipv4()
+            if loop_v4:
+                eps.append(
+                    {
+                        "protocol": protocol,
+                        "host": loop_v4,
+                        "port": port,
+                        "scope": "lan_ipv4",
+                        "api_prefix": "/peer/v1",
+                    }
+                )
+            loop_v6 = discover_primary_ipv6()
+            if loop_v6:
+                eps.append(
+                    {
+                        "protocol": protocol,
+                        "host": loop_v6,
+                        "port": port,
+                        "scope": "ipv6",
+                        "api_prefix": "/peer/v1",
+                    }
+                )
         else:
             lan_v4 = discover_primary_ipv4()
             if lan_v4:
@@ -1017,18 +1080,34 @@ class ToolboxWorkerRuntime:
                     "api_prefix": "/peer/v1",
                 }
             )
-            if ":" in self.listen_host:
-                v6 = discover_primary_ipv6()
-                if v6:
-                    eps.append(
-                        {
-                            "protocol": protocol,
-                            "host": v6,
-                            "port": port,
-                            "scope": "ipv6",
-                            "api_prefix": "/peer/v1",
-                        }
-                    )
+            # Always probe a global IPv6 source address (not only when the
+            # listen host is an IPv6 literal): on dual-stack machines the
+            # AF_INET6 connect below still yields the local global v6.
+            v6 = discover_primary_ipv6()
+            if v6:
+                eps.append(
+                    {
+                        "protocol": protocol,
+                        "host": v6,
+                        "port": port,
+                        "scope": "ipv6",
+                        "api_prefix": "/peer/v1",
+                    }
+                )
+            # Public scope: only advertised when the egress public IP differs
+            # from the LAN IP (i.e. NAT / port-forwarding exists), so private
+            # machines are not falsely reported as publicly reachable.
+            public_ip = discover_public_ip()
+            if public_ip and public_ip != lan_v4:
+                eps.append(
+                    {
+                        "protocol": protocol,
+                        "host": public_ip,
+                        "port": port,
+                        "scope": "public",
+                        "api_prefix": "/peer/v1",
+                    }
+                )
 
         eps.extend(self.extra_endpoints)
         return eps
@@ -1106,6 +1185,9 @@ class ToolboxWorkerRuntime:
                 "queue_depth": qdepth,
                 "stats": stats,
             }
+            if self._caps_dirty:
+                payload["capabilities"] = dict(self.capabilities)
+                self._caps_dirty = False
 
         code, headers, raw_body = self._control.request("POST", "/api/services/heartbeat", payload)
         if code == 205:

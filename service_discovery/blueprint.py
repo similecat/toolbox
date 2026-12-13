@@ -93,6 +93,47 @@ def require_registered_worker(expected_service_type: Optional[str] = None) -> Ca
     return decorator
 
 
+def _is_trusted_client() -> bool:
+    """Shared API key holder OR any logged-in web user (per policy, both may
+    read direct-backend credentials such as capabilities.backend_api_key)."""
+    return bool(getattr(g, "is_api_authenticated", False) or getattr(g, "current_user", None))
+
+
+def _expose_backend_keys(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Inject capabilities.backend_api_key into llm-inference worker views when allowed."""
+    if not _is_trusted_client():
+        return payload
+
+    workers = payload.get("workers")
+    if isinstance(workers, list):
+        payload["workers"] = [
+            _expose_worker_backend_key(w) if isinstance(w, dict) else w for w in workers
+        ]
+    peers = payload.get("peers")
+    if isinstance(peers, list):
+        payload["peers"] = [
+            _expose_worker_backend_key(p) if isinstance(p, dict) else p for p in peers
+        ]
+    worker = payload.get("worker")
+    if isinstance(worker, dict):
+        payload["worker"] = _expose_worker_backend_key(worker)
+    return payload
+
+
+def _expose_worker_backend_key(view: Dict[str, Any]) -> Dict[str, Any]:
+    if view.get("service_type") != "llm-inference":
+        return view
+    caps = view.get("capabilities")
+    if not isinstance(caps, dict) or not caps.get("backend_api_key"):
+        return view
+    # The store keeps the full capabilities dict (incl. backend_api_key);
+    # make a shallow copy so the cached record is never mutated.
+    exposed = dict(view)
+    exposed["capabilities"] = dict(caps)
+    exposed["backend_api_key"] = caps["backend_api_key"]
+    return exposed
+
+
 def create_service_discovery_blueprint(
     *,
     project_root: str,
@@ -172,6 +213,22 @@ def create_service_discovery_blueprint(
         resp.headers["Content-Disposition"] = 'attachment; filename="worker_sdk.py"'
         return _set_no_store(resp)
 
+    @bp.route("/api/services/llm_worker.py", methods=["GET"])
+    @bp.route("/api/services/llm_inference_worker.py", methods=["GET"])
+    def download_llm_worker():
+        llm_worker_path = os.path.join(project_root, "clients", "llm_worker.py")
+        if not os.path.isfile(llm_worker_path):
+            return _json_no_store({"error": "LLM worker script not found on server"}, 404)
+        with open(llm_worker_path, "rb") as f:
+            script_bytes = f.read()
+        resp = Response(
+            script_bytes,
+            status=200,
+            mimetype="text/x-python; charset=utf-8",
+        )
+        resp.headers["Content-Disposition"] = 'attachment; filename="llm_worker.py"'
+        return _set_no_store(resp)
+
     # ============================================================
     # Service Discovery REST APIs (/api/services/*)
     # ============================================================
@@ -182,6 +239,7 @@ def create_service_discovery_blueprint(
         status_filter = request.args.get("status")
         health_filter = request.args.get("health")
         capability = request.args.get("capability")
+        model = request.args.get("model")
         machine_id = request.args.get("machine_id")
         query = request.args.get("q")
         healthy_only = request.args.get("healthy_only", "").strip().lower() in ("1", "true", "yes")
@@ -191,6 +249,7 @@ def create_service_discovery_blueprint(
             status_filter=status_filter,
             health_filter=health_filter,
             capability=capability,
+            model=model,
             machine_id=machine_id,
             query=query,
             healthy_only=healthy_only,
@@ -211,19 +270,23 @@ def create_service_discovery_blueprint(
                 resp.headers[k] = v
             return _set_no_store(resp)
 
-        return _json_no_store(result, 200, extra_headers=headers)
+        # backend_api_key exposure depends on the caller's identity, so it is
+        # applied after the (identity-independent) ETag check above.
+        return _json_no_store(_expose_backend_keys(result), 200, extra_headers=headers)
 
     @bp.route("/api/services/discover/<service_type>", methods=["GET"])
     def api_discover_peers(service_type: str):
         capability = request.args.get("capability")
+        model = request.args.get("model")
         exclude_worker_id = request.args.get("exclude_worker_id") or request.headers.get("X-Worker-Id")
 
         result = service_store.discover_service_peers(
             service_type,
             capability=capability,
+            model=model,
             exclude_worker_id=exclude_worker_id,
         )
-        q_sig = f"{service_type}|{capability or ''}|{exclude_worker_id or ''}".encode("utf-8")
+        q_sig = f"{service_type}|{capability or ''}|{model or ''}|{exclude_worker_id or ''}".encode("utf-8")
         q_hash = hashlib.sha1(q_sig).hexdigest()[:8]
         scoped_etag = f"{result['etag'][:-1]}-{q_hash}\""
         result["etag"] = scoped_etag
@@ -239,7 +302,7 @@ def create_service_discovery_blueprint(
                 resp.headers[k] = v
             return _set_no_store(resp)
 
-        return _json_no_store(result, 200, extra_headers=headers)
+        return _json_no_store(_expose_backend_keys(result), 200, extra_headers=headers)
 
     @bp.route("/api/services/<worker_id>", methods=["GET"])
     def api_get_worker(worker_id: str):
@@ -251,7 +314,7 @@ def create_service_discovery_blueprint(
         detail = service_store.get_worker_detail(worker_id, hours=hours)
         if detail is None:
             return _json_no_store({"error": "Worker service not found"}, 404)
-        return _json_no_store(detail, 200)
+        return _json_no_store(_expose_backend_keys(detail), 200)
 
     @bp.route("/api/services/register", methods=["POST"])
     def api_register_service():

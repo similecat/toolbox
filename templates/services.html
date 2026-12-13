@@ -874,6 +874,16 @@
                 <div class="setup-title">1. Start Existing VibeVoice TTS Worker (Mandatory Registration + P2P Server)</div>
                 <pre class="code-block">python VibeVoice/demo/tts_worker.py --base_url "{{ server_base_url }}" --api_key "{{ key_placeholder }}" --p2p_port 9410</pre>
 
+                <div class="setup-title">1b. Start LLM Worker (P2P proxy: list_models / proxy_chat / proxy_raw) + direct Basalt registration</div>
+                <pre class="code-block">python clients/llm_worker.py --server "{{ server_base_url }}" --api-key "{{ key_placeholder }}" \
+    --inference-url http://127.0.0.1:8080 --inference-api-key &lt;BASALT_API_KEY&gt;
+# Registers TWO services: 'llm-worker' (P2P mesh) and 'llm-inference' (direct
+# Basalt port + live health + backend API key, visible to all logged-in users).
+# Boot-time auto-start: append --install-service (sudo on Linux).</pre>
+
+                <div class="setup-title">1c. Download the LLM worker script</div>
+                <pre class="code-block"><a href="/api/services/llm_worker.py" style="color:#4f46e5;">{{ server_base_url }}/api/services/llm_worker.py</a></pre>
+
                 <div class="setup-title">2. Build Any New Worker Service &amp; Call Peer Workers Directly (Zero Central Server Hop)</div>
                 <pre class="code-block">from worker_sdk import ToolboxWorkerRuntime
 
@@ -1033,11 +1043,18 @@ with runtime:
                 const opsHtml = ops.length
                     ? ops.map(op => `<span class="op-chip">${escapeHtml(op)}()</span>`).join("")
                     : `<span class="stat-muted">queue worker</span>`;
+                const models = (cat.models || []).slice(0, 4);
+                const modelsHtml = (cat.model_discriminated || cat.service_type === "llm-inference") && models.length
+                    ? `<div class="op-chips">${models.map(m => `<span class="op-chip" style="background:#eef2ff;border-color:#c7d2fe;color:#3730a3;">${escapeHtml(m)}</span>`).join("")}</div>`
+                    : "";
+                const title = cat.display_name && cat.display_name !== cat.service_type
+                    ? `${escapeHtml(cat.display_name)} · ${escapeHtml(cat.service_type)}`
+                    : escapeHtml(cat.service_type);
 
                 return `
                     <div class="catalog-card ${selected}" data-svc="${escapeHtml(cat.service_type)}">
                         <div class="catalog-top">
-                            <span class="svc-tag">${escapeHtml(cat.service_type)}</span>
+                            <span class="svc-tag" title="${title}">${escapeHtml(cat.service_type)}</span>
                             <span class="svc-ver">v${escapeHtml(vers)}</span>
                         </div>
                         <div class="catalog-metrics">
@@ -1045,6 +1062,7 @@ with runtime:
                             <span>Load: <strong>${cat.active_tasks}</strong>/${cat.total_capacity}</span>
                             <span>Reqs: <strong>${formatNum(cat.total_requests)}</strong> (${formatNum(cat.p2p_requests)} P2P)</span>
                         </div>
+                        ${modelsHtml}
                         <div class="op-chips">${opsHtml}</div>
                     </div>
                 `;
@@ -1093,19 +1111,45 @@ with runtime:
                 const bCls = badgeClassFor(eff);
                 const st = w.stats || {};
 
-                // Endpoints
+                // Endpoints (P2P listeners or direct backend ports), tagged with scope
                 const eps = w.endpoints || [];
+                const SCOPE_LABEL = {
+                    loopback: ["Loopback", "#6b7280"],
+                    lan_ipv4: ["LAN", "#2563eb"],
+                    ipv6: ["IPv6", "#7c3aed"],
+                    public: ["Public", "#059669"],
+                    hostname: ["Host", "#9333ea"],
+                };
                 const epsHtml = eps.length
                     ? eps.map(e => {
                         const url = e.url || `${e.protocol || e.scheme || "http"}://${e.host}:${e.port}`;
-                        return `<span class="ep-chip" data-copy="${escapeHtml(url)}" title="Click to copy P2P endpoint">${escapeHtml(url)}</span>`;
+                        const [label, color] = SCOPE_LABEL[e.scope] || ["", ""];
+                        const tag = label
+                            ? `<span style="font-size:0.62rem;font-weight:700;text-transform:uppercase;color:${color};margin-right:4px;">${escapeHtml(label)}</span>`
+                            : "";
+                        return `<span class="ep-chip" data-copy="${escapeHtml(url)}" title="Click to copy endpoint (${escapeHtml(e.scope || "")})">${tag}${escapeHtml(url)}</span>`;
                     }).join("")
                     : `<span class="stat-muted">No P2P listener</span>`;
 
+                // Direct-backend API key (llm-inference): visible to every logged-in user / API client
+                let keyLine = "";
+                if (w.service_type === "llm-inference" && w.backend_api_key) {
+                    keyLine = `<div class="worker-sub mono" style="margin-top:4px;">🔑 API key: <span class="ep-chip" data-copy="${escapeHtml(w.backend_api_key)}" title="Click to copy backend API key">${escapeHtml(w.backend_api_key)}</span></div>`;
+                }
+
                 const ops = ((w.capabilities && w.capabilities.operations) || []);
-                const opsLine = ops.length
+                let opsLine = ops.length
                     ? `<div class="worker-sub mono">ops: ${ops.map(escapeHtml).join(", ")}</div>`
                     : "";
+                if (w.service_type === "llm-inference") {
+                    const bh = (w.capabilities && w.capabilities.backend_health) || null;
+                    const bhText = bh
+                        ? `${escapeHtml(String(bh.status || "unknown"))}${bh.model ? " · " + escapeHtml(String(bh.model)) : ""}${bh.max_context ? " · ctx " + escapeHtml(String(bh.max_context)) : ""}`
+                        : "";
+                    if (bhText) {
+                        opsLine += `<div class="worker-sub mono">direct backend: ${bhText}</div>`;
+                    }
+                }
 
                 // Load bar
                 const loadPct = Math.min(100, Math.max(0, Math.round(Number(w.load_ratio || 0) * 100)));
@@ -1130,9 +1174,11 @@ with runtime:
                             <div>
                                 <span class="svc-tag">${escapeHtml(w.service_type)}</span>
                                 <span class="svc-ver" style="margin-left:4px;">v${escapeHtml(w.service_version)}</span>
+                                ${w.service_type === "llm-inference" ? `<span class="svc-ver" style="margin-left:4px;background:#ecfdf5;color:#065f46;">Direct Basalt</span>` : ""}
                             </div>
                             <div style="margin-top:6px;">${epsHtml}</div>
                             ${opsLine}
+                            ${keyLine}
                         </td>
                         <td>
                             <span class="badge ${bCls}"><span class="dot"></span>${escapeHtml(eff)}</span>

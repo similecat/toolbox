@@ -307,13 +307,35 @@ sudo python3 clients/machine_agent.py --server https://byang.japaneast.cloudapp.
 
 ### Worker Service Discovery & Direct P2P Mesh APIs (`/services` & `clients/worker_sdk.py`)
 - **Mandatory Worker Policy**: All worker-only endpoints (`GET /api/tts/worker/jobs`, `POST /api/tts/job/<id>/status`, `POST /api/tts/job/<id>/result`, and any future `@require_registered_worker("<service_type>")` routes) require an active worker registration lease (`X-Worker-Id` + `X-Worker-Lease`), returning `428 Precondition Required` if unregistered or expired (`>1.5×` `heartbeat_interval`).
-- **GET** `/api/services` — List fleet summary KPIs, grouped `service_catalog`, and all registered workers (supports `ETag` / `If-None-Match` `304 Not Modified`, `?service_type=`, `?status=`, `?health=`, `?capability=`, and `?q=`). Accessible to logged-in web users and API-key clients.
-- **GET** `/api/services/discover/<service_type>` — Pull routable online peer workers and their ranked P2P endpoints (supports `ETag` caching and `?capability=key:val`).
+- **GET** `/api/services` — List fleet summary KPIs, grouped `service_catalog`, and all registered workers (supports `ETag` / `If-None-Match` `304 Not Modified`, `?service_type=`, `?status=`, `?health=`, `?capability=`, `?model=`, and `?q=`). Accessible to logged-in web users and API-key clients.
+- **GET** `/api/services/discover/<service_type>` — Pull routable online peer workers and their ranked P2P endpoints (supports `ETag` caching, `?capability=key:val`, and `?model=<name-or-slug>` for LLM peers). For `llm-inference` peers, authenticated clients also receive `backend_api_key`.
 - **GET** `/api/services/<worker_id>` — Fetch full worker basic info, live status, custom statistics, and 5-minute historical metric rollups (`?hours=24`).
 - **POST** `/api/services/register` — Register worker service metadata, capabilities, and P2P endpoints; returns `worker_lease_token`, `peer_auth_token`, and `peer_verify_secret`.
 - **POST** `/api/services/heartbeat` — Send `30s` live status & statistical telemetry pulse (`204 No Content` with refreshed `X-Peer-Token`, or `205 Reset Content` to trigger automatic re-registration).
 - **POST** `/api/services/deregister` & **DELETE** `/api/services/<worker_id>` — Gracefully mark a worker offline or delete a retired worker record.
 - **GET** `/api/services/worker_sdk.py` (or `/services/worker_sdk.py`) — Download the standalone zero-dependency Python 3.8+ SDK (`clients/worker_sdk.py`) for building workers that call peer workers directly (`runtime.call_peer("tts", "synthesize", ...)` / `runtime.call_peer_raw(...)`) with offline HMAC `X-Peer-Token` verification and automatic replica failover.
+
+### LLM Service Categories (`clients/llm_worker.py`)
+
+A single LLM worker process registers **two** service categories on the fleet, bridging any locally-running OpenAI-compatible inference server (e.g. the Qwen4-35B-A3B deployment served by Basalt):
+
+- **`llm-worker` (P2P proxy)** — the Toolbox mesh worker. Must declare `capabilities.models[]` (`{name, slug, size, quantization, context_length, api_style, ...}`) at registration and heartbeat; the server rejects payloads without models. Models are probed live from `{inference_url}/v1/models` at startup and every `--model-refresh-sec` (default 300s), so hot-swapped models update without a restart. P2P operations: `list_models`, `proxy_chat` (raw OpenAI `/v1/chat/completions` passthrough incl. streaming bodies), and `proxy_raw` (arbitrary path passthrough).
+- **`llm-inference` (direct Basalt)** — direct registration of the inference backend itself: exposes the backend's **own port** (no P2P server) with `loopback` / `lan_ipv4` / `ipv6` / `public` scoped endpoints (`api_prefix=/v1`), carries live `/health` status in `capabilities.backend_health`, and stores the backend API key in `capabilities.backend_api_key`. **Every authenticated Toolbox client (logged-in web user or shared API key) can read the backend key** from `/api/services`, `/api/services/discover/llm-inference`, and `/api/services/<worker_id>` responses (top-level `backend_api_key` field); the Worker & Service Discovery page shows a click-to-copy 🔑 chip.
+- **Discovery by model**: `GET /api/services?service_type=llm-worker&model=Qwen4-35B-A3B`, `GET /api/services/discover/llm-worker?model=qwen4-35b-a3b`, or capability syntax `?capability=model:qwen4-35b-a3b`.
+- **Boot-time auto-start**: `--install-service` registers a systemd unit (`toolbox-llm-worker.service`) on Linux or a `/SC ONSTART` Scheduled Task (`ToolboxLLMWorker`, with API keys stored in `worker.env` instead of the task command line) on Windows — both start with the machine, with no logon required.
+
+```bash
+# Foreground
+python clients/llm_worker.py --server https://byang.japaneast.cloudapp.azure.com \
+    --api-key <API_KEY> --inference-url http://127.0.0.1:8080 \
+    --inference-api-key <BASALT_API_KEY>
+
+# Boot-time auto-start (Linux sudo / Windows with account password)
+sudo python clients/llm_worker.py --server ... --api-key <API_KEY> --install-service
+python clients/llm_worker.py --server ... --api-key <API_KEY> --service-password <PW> --install-service
+```
+
+> Worker P2P endpoints are advertised with all reachable scopes: `lan_ipv4`, `loopback`, `ipv6` (global source address probing), and `public` (egress IP, only when it differs from the LAN IP, i.e. NAT/port-forwarding exists).
 
 ---
 

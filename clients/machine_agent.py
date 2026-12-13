@@ -30,6 +30,7 @@ import json
 import os
 import platform
 import random
+import re
 import shutil
 import signal
 import socket
@@ -478,8 +479,6 @@ def _build_agent_cli_args(args: argparse.Namespace) -> List[str]:
     cli: List[str] = [
         "--server",
         args.server,
-        "--api-key",
-        args.api_key,
         "--interval",
         str(args.interval),
         "--status",
@@ -525,23 +524,44 @@ def install_background_service(args: argparse.Namespace) -> int:
         runner = str(pythonw if pythonw.is_file() else py_exe)
 
         cmd_parts = [runner, str(dest_script)] + _build_agent_cli_args(args)
-        tr_cmd = subprocess.list2cmdline(cmd_parts)
-
-        res = subprocess.run(
-            [
-                "schtasks.exe",
-                "/Create",
-                "/F",
-                "/SC",
-                "ONLOGON",
-                "/TN",
-                WINDOWS_TASK_NAME,
-                "/TR",
-                tr_cmd,
-            ],
-            capture_output=True,
-            text=True,
+        # Keep the API key out of the visible scheduled-task command line.
+        env_file = install_dir / "agent.env"
+        env_file.write_text(f"TOOLBOX_API_KEY={args.api_key}\n", encoding="utf-8")
+        wrapper = install_dir / "toolbox_machine_agent.cmd"
+        inner = subprocess.list2cmdline(cmd_parts).replace(f"--api-key {args.api_key}", "--api-key \"%TOOLBOX_API_KEY%\"")
+        wrapper.write_text(
+            "@echo off\r\n"
+            "setlocal\r\n"
+            f"for /f \"usebackq tokens=1,* delims==\" %%K in (\"{env_file}\") do set \"%%K=%%V\"\r\n"
+            f"{inner}\r\n",
+            encoding="utf-8",
         )
+        tr_cmd = f"cmd.exe /c \"{wrapper}\""
+
+        create_cmd = [
+            "schtasks.exe",
+            "/Create",
+            "/F",
+            "/SC",
+            "ONSTART" if args.boot_task else "ONLOGON",
+            "/TN",
+            WINDOWS_TASK_NAME,
+            "/TR",
+            tr_cmd,
+        ]
+        if args.boot_task and args.service_password:
+            # /SC ONSTART runs with the machine; a stored account password is
+            # required so the task executes without any interactive logon.
+            create_cmd.extend(
+                ["/RU", os.environ.get("USERNAME") or "SYSTEM", "/RP", args.service_password, "/RL", "HIGHEST"]
+            )
+        elif args.boot_task:
+            print(
+                "[WARN] --boot-task without --service-password: task may not run until logon.",
+                file=sys.stderr,
+            )
+
+        res = subprocess.run(create_cmd, capture_output=True, text=True)
         if res.returncode != 0:
             print(f"[ERROR] Failed to register Scheduled Task: {res.stderr.strip() or res.stdout.strip()}", file=sys.stderr)
             return 1
@@ -565,20 +585,11 @@ def install_background_service(args: argparse.Namespace) -> int:
     os.chmod(env_file, 0o600)
 
     # Strip --api-key from command line on Linux so it isn't visible in `ps aux`
+    # (TOOLBOX_API_KEY is provided via EnvironmentFile above).
     safe_args = _build_agent_cli_args(args)
-    cleaned_args: List[str] = []
-    skip_next = False
-    for tok in safe_args:
-        if skip_next:
-            skip_next = False
-            continue
-        if tok == "--api-key":
-            skip_next = True
-            continue
-        cleaned_args.append(tok)
 
     import shlex
-    exec_args = " ".join(shlex.quote(x) for x in ([sys.executable, str(dest_script)] + cleaned_args))
+    exec_args = " ".join(shlex.quote(x) for x in ([sys.executable, str(dest_script)] + safe_args))
     unit_content = f"""[Unit]
 Description=Web Toolbox Machine Discovery Agent
 After=network-online.target
@@ -642,6 +653,12 @@ def run_agent(args: argparse.Namespace) -> int:
 
     machine_id = load_or_create_machine_id(args.machine_id)
     machine_name = (args.name or os.environ.get("TOOLBOX_MACHINE_NAME") or socket.gethostname() or "unknown-host").strip()
+    if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", machine_name):
+        print(
+            f"[WARN] machine_name {machine_name!r} looks like an IP address; "
+            "omit --name to report the real hostname instead.",
+            file=sys.stderr,
+        )
     os_info = get_os_summary()
     interval = max(10, min(600, int(args.interval)))
 
@@ -870,6 +887,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--uninstall-service",
         action="store_true",
         help="Remove installed systemd service (Linux) or Scheduled Task (Windows)",
+    )
+    p.add_argument(
+        "--boot-task",
+        action="store_true",
+        help="(Windows) Register the scheduled task at machine startup (/SC ONSTART) instead of logon",
+    )
+    p.add_argument(
+        "--service-password",
+        default=os.environ.get("TOOLBOX_SERVICE_PASSWORD", ""),
+        help="(Windows) Account password used with --boot-task so the task runs without logon",
     )
     return p
 

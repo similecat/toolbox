@@ -29,6 +29,50 @@ ROUTABLE_PEER_STATUSES = frozenset({"serving", "idle", "busy"})
 VALID_ENDPOINT_PROTOCOLS = frozenset({"http", "https"})
 VALID_ENDPOINT_SCOPES = frozenset({"loopback", "lan_ipv4", "ipv6", "hostname", "public"})
 
+# ------------------------------------------------------------
+# Reserved service-type catalog. Workers of a listed type must
+# satisfy its extra requirements (e.g. llm-inference workers
+# must declare capabilities.models so the fleet can be told
+# apart by the LLM model each worker actually serves).
+# ------------------------------------------------------------
+LLM_WORKER_SERVICE_TYPE = "llm-worker"
+LLM_INFERENCE_SERVICE_TYPE = "llm-inference"
+# Categories with reserved semantics & extra registration requirements.
+# service_type values NOT listed here remain free-form (legacy categories such
+# as 'ocr' keep working), but listed ones get display metadata and validation.
+KNOWN_SERVICE_CATALOG: Dict[str, Dict[str, Any]] = {
+    "tts": {
+        "display_name": "Text-to-Speech",
+        "model_discriminated": False,
+    },
+    "math-engine": {
+        "display_name": "Math Engine",
+        "model_discriminated": False,
+    },
+    "orchestrator": {
+        "display_name": "Orchestrator",
+        "model_discriminated": False,
+    },
+    "video-dubber": {
+        "display_name": "Video Dubber",
+        "model_discriminated": False,
+    },
+    # Toolbox P2P worker bridging an OpenAI-compatible inference backend:
+    # provides list_models / proxy_chat / proxy_raw over the P2P mesh.
+    "llm-worker": {
+        "display_name": "LLM Worker (P2P)",
+        "model_discriminated": True,
+    },
+    # Direct registration of the inference backend itself (e.g. Basalt):
+    # exposes the backend's own port & live health; carries the backend API
+    # key (capabilities.backend_api_key) for authenticated Toolbox clients.
+    "llm-inference": {
+        "display_name": "LLM Inference (Basalt)",
+        "model_discriminated": False,
+        "direct_backend": True,
+    },
+}
+
 _WORKER_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SERVICE_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
@@ -103,6 +147,54 @@ def validate_service_type(raw: Any) -> str:
             "Invalid service_type: must be 1-64 characters matching [a-z0-9._-]"
         )
     return val
+
+
+def model_slug(raw: Any) -> str:
+    """Normalize an LLM model name into a lowercase slug usable in worker_id/capability filters."""
+    val = sanitize_short_text(raw, max_len=128).strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", val).strip("-")
+    return slug[:64] or "unknown-model"
+
+
+def normalize_llm_models(raw: Any) -> List[Dict[str, Any]]:
+    """Validate & sanitize the capabilities.models array required by llm-worker workers."""
+    if raw is None:
+        raise ServiceValidationError(
+            "llm-inference workers must declare capabilities.models "
+            "(array of {name, size, quantization, context_length, api_style})"
+        )
+    if not isinstance(raw, list):
+        raise ServiceValidationError("capabilities.models must be a JSON array")
+    if not raw:
+        raise ServiceValidationError("capabilities.models must contain at least one model")
+    if len(raw) > 16:
+        raise ServiceValidationError("capabilities.models may contain at most 16 entries")
+
+    normalized: List[Dict[str, Any]] = []
+    seen_slugs: set = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ServiceValidationError(f"capabilities.models[{idx}] must be an object")
+        name = sanitize_short_text(item.get("name"), max_len=128)
+        if not name:
+            raise ServiceValidationError(f"capabilities.models[{idx}].name is required")
+        slug = model_slug(name)
+        if slug in seen_slugs:
+            continue
+        seen_slugs.add(slug)
+        entry: Dict[str, Any] = {"name": name, "slug": slug}
+        for field in ("size", "quantization", "api_style"):
+            val = sanitize_short_text(item.get(field), max_len=64)
+            if val:
+                entry[field] = val
+        ctx_len = _nonneg_int(item.get("context_length"), fallback=0)
+        if ctx_len > 0:
+            entry["context_length"] = min(ctx_len, 10_000_000)
+        vram = _opt_nonneg_float(item.get("vram_gb"))
+        if vram is not None:
+            entry["vram_gb"] = vram
+        normalized.append(entry)
+    return normalized
 
 
 def validate_service_version(raw: Any) -> str:
@@ -238,10 +330,15 @@ def normalize_endpoints(raw: Any) -> List[Dict[str, Any]]:
         if scope not in VALID_ENDPOINT_SCOPES:
             scope = default_scope
 
-        api_prefix = sanitize_short_text(item.get("api_prefix") or "/peer/v1", max_len=64)
-        if not api_prefix.startswith("/"):
-            api_prefix = "/" + api_prefix
-        api_prefix = api_prefix.rstrip("/") or "/peer/v1"
+        raw_prefix = item.get("api_prefix")
+        if raw_prefix is None or str(raw_prefix).strip() == "":
+            api_prefix = "/peer/v1"
+        else:
+            api_prefix = sanitize_short_text(raw_prefix, max_len=64)
+            if not api_prefix.startswith("/"):
+                api_prefix = "/" + api_prefix
+            # Direct-backend endpoints (llm-inference) may legitimately use "/"
+            api_prefix = api_prefix.rstrip("/") if len(api_prefix) > 1 else "/"
 
         host_bracketed = f"[{host}]" if is_ipv6 else host
         url = f"{protocol}://{host_bracketed}:{port}"
@@ -274,7 +371,11 @@ def normalize_capabilities(raw: Any) -> Dict[str, Any]:
         if not key:
             continue
         if isinstance(v, list):
-            cleaned[key] = [sanitize_short_text(x, max_len=128) for x in v[:64] if str(x).strip()]
+            if key == "models" and v and all(isinstance(x, dict) for x in v):
+                # LLM model catalog entries keep their structured fields
+                cleaned[key] = normalize_llm_models(v)
+            else:
+                cleaned[key] = [sanitize_short_text(x, max_len=128) for x in v[:64] if str(x).strip()]
         elif isinstance(v, (bool, int, float)) or v is None:
             cleaned[key] = v
         elif isinstance(v, dict):
@@ -555,6 +656,62 @@ def compute_worker_view(rec: Dict[str, Any], now: float) -> Dict[str, Any]:
     }
 
 
+def _validate_llm_models_capability(service_type: str, capabilities: Dict[str, Any]) -> None:
+    """Enforce per-category capability requirements (models array / backend metadata)."""
+    cat = KNOWN_SERVICE_CATALOG.get(service_type)
+    if not cat:
+        return
+    if cat.get("model_discriminated"):
+        if not isinstance(capabilities.get("models"), list) or not capabilities.get("models"):
+            raise ServiceValidationError(
+                f"'{service_type}' workers must declare a non-empty capabilities.models array "
+                "(see clients/llm_worker.py)"
+            )
+    if cat.get("direct_backend"):
+        if not sanitize_short_text(capabilities.get("backend"), max_len=256):
+            raise ServiceValidationError(
+                f"'{service_type}' workers must declare capabilities.backend "
+                "(the direct inference backend URL, e.g. http://192.168.0.132:8080)"
+            )
+
+
+def _model_names(capabilities: Dict[str, Any]) -> List[str]:
+    """Extract served LLM model names from a worker's capabilities (empty for other types)."""
+    models = capabilities.get("models")
+    if not isinstance(models, list):
+        return []
+    names: List[str] = []
+    for item in models:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            if name:
+                names.append(name)
+        elif str(item).strip():
+            names.append(str(item).strip())
+    return names
+
+
+def _matches_model_filter(capabilities: Dict[str, Any], model_query: str) -> bool:
+    needle = model_query.strip().lower()
+    if not needle:
+        return True
+    for name in _model_names(capabilities):
+        if needle == name.lower() or needle == model_slug(name) or needle in name.lower():
+            return True
+    return False
+
+
+def _redact_backend_api_key(view: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip capabilities.backend_api_key from a worker view for unauthenticated callers."""
+    caps = view.get("capabilities")
+    if isinstance(caps, dict) and "backend_api_key" in caps:
+        redacted = dict(view)
+        redacted["capabilities"] = dict(caps)
+        redacted["capabilities"].pop("backend_api_key", None)
+        return redacted
+    return view
+
+
 def _matches_capability(capabilities: Dict[str, Any], cap_query: str) -> bool:
     needle = cap_query.strip().lower()
     if not needle:
@@ -563,12 +720,31 @@ def _matches_capability(capabilities: Dict[str, Any], cap_query: str) -> bool:
         req_key, req_val = needle.split(":", 1)
         req_key = req_key.strip()
         req_val = req_val.strip()
+        # "model:<name>" is a friendly alias for the llm-inference "models" key.
+        if req_key == "model":
+            req_key = "models"
         for k, v in capabilities.items():
             if k.lower() == req_key:
                 if not req_val:
                     return True
                 if isinstance(v, list):
-                    return any(req_val == str(item).lower() for item in v)
+                    for item in v:
+                        if req_val == str(item).lower():
+                            return True
+                        # LLM models are lists of {name, slug, ...} objects
+                        if isinstance(item, dict) and (
+                            req_val == str(item.get("slug") or "").lower()
+                            or req_val == str(item.get("name") or "").lower()
+                        ):
+                            return True
+                    # "model:<name>" is a friendly alias for the llm-inference
+                    # "models" capability key.
+                    if req_key == "model" and any(
+                        isinstance(item, dict)
+                        and (req_val == str(item.get("slug") or "").lower() or req_val == str(item.get("name") or "").lower())
+                        for item in v
+                    ):
+                        return True
                 if isinstance(v, dict):
                     return any(req_val == str(sk).lower() or req_val == str(sv).lower() for sk, sv in v.items())
                 return req_val == str(v).lower()
@@ -899,6 +1075,7 @@ class ServiceStore:
         os_info = sanitize_short_text(payload.get("os_info"), max_len=128)
         endpoints = normalize_endpoints(payload.get("endpoints"))
         capabilities = normalize_capabilities(payload.get("capabilities"))
+        _validate_llm_models_capability(service_type, capabilities)
         worker_status = validate_worker_status(payload.get("worker_status"), default="serving")
         status_detail = sanitize_short_text(payload.get("status_detail"), max_len=256)
         max_concurrency = validate_bounded_int(
@@ -1028,6 +1205,9 @@ class ServiceStore:
             rec = cache.get(worker_id)
             if rec is None:
                 return None
+
+            if new_caps is not None:
+                _validate_llm_models_capability(rec["service_type"], new_caps)
 
             routing_changed = False
             metadata_changed = False
@@ -1273,6 +1453,7 @@ class ServiceStore:
         status_filter: Optional[str] = None,
         health_filter: Optional[str] = None,
         capability: Optional[str] = None,
+        model: Optional[str] = None,
         machine_id: Optional[str] = None,
         query: Optional[str] = None,
         healthy_only: bool = False,
@@ -1291,8 +1472,11 @@ class ServiceStore:
             stype = w["service_type"]
             entry = catalog_map.get(stype)
             if entry is None:
+                cat = KNOWN_SERVICE_CATALOG.get(stype) or {}
                 entry = {
                     "service_type": stype,
+                    "display_name": cat.get("display_name") or stype,
+                    "model_discriminated": bool(cat.get("model_discriminated")),
                     "total_workers": 0,
                     "healthy_workers": 0,
                     "routable_workers": 0,
@@ -1321,6 +1505,7 @@ class ServiceStore:
                 entry["operations"].update(str(x) for x in caps["operations"])
             if isinstance(caps.get("languages"), list):
                 entry["languages"].update(str(x) for x in caps["languages"])
+            entry.setdefault("_models", set()).update(_model_names(caps))
 
             if w["health_status"] == "healthy":
                 entry["healthy_workers"] += 1
@@ -1359,6 +1544,7 @@ class ServiceStore:
             c["versions"] = sorted(c["versions"])
             c["operations"] = sorted(c["operations"])
             c["languages"] = sorted(c["languages"])
+            c["models"] = sorted(c.pop("_models", set()))
             if c["healthy_workers"] == 0:
                 c["service_status"] = "offline"
             elif c["healthy_workers"] < c["total_workers"]:
@@ -1441,6 +1627,8 @@ class ServiceStore:
             filtered = [w for w in filtered if w["machine_id"] == mid]
         if capability:
             filtered = [w for w in filtered if _matches_capability(w["capabilities"], capability)]
+        if model:
+            filtered = [w for w in filtered if _matches_model_filter(w["capabilities"], model)]
         if query:
             q = query.strip().lower()
             if q:
@@ -1474,6 +1662,7 @@ class ServiceStore:
         service_type: str,
         *,
         capability: Optional[str] = None,
+        model: Optional[str] = None,
         exclude_worker_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Fast-path discovery returning healthy, routable worker replicas ranked by load & latency."""
@@ -1491,6 +1680,7 @@ class ServiceStore:
             and w["is_routable"]
             and (not exclude_worker_id or w["worker_id"] != exclude_worker_id)
             and (not capability or _matches_capability(w["capabilities"], capability))
+            and (not model or _matches_model_filter(w["capabilities"], model))
         ]
 
         candidates.sort(
