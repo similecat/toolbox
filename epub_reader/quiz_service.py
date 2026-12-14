@@ -57,6 +57,8 @@ def _resolve_relay_model(client: Any, pinned_model: str) -> str:
     try:
         from flask import current_app
 
+        from service_discovery import get_service_store
+
         with current_app.app_context():
             store = get_service_store()
             result = store.discover_service_peers("llm-worker")
