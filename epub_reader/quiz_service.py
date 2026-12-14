@@ -44,6 +44,34 @@ def _resolve_relay_llm_config() -> Optional[Dict[str, str]]:
     return {"model": model}
 
 
+def _resolve_relay_model(client: Any, pinned_model: str) -> str:
+    """Resolve a concrete model name for relay quiz calls.
+
+    When no model is pinned via env, auto-select the first model advertised by
+    a healthy llm-worker peer (same behavior as the chat tool). An empty model
+    would be forwarded verbatim to the inference backend, which rejects it with
+    "The model '' does not exist".
+    """
+    if pinned_model:
+        return pinned_model
+    try:
+        from flask import current_app
+
+        with current_app.app_context():
+            store = get_service_store()
+            result = store.discover_service_peers("llm-worker")
+            for peer in result.get("peers", []):
+                caps = peer.get("capabilities") or {}
+                for item in caps.get("models") or []:
+                    if isinstance(item, dict):
+                        name = str(item.get("name") or "").strip()
+                        if name:
+                            return name
+    except Exception:
+        pass
+    return ""
+
+
 def _relay_chat_completion(
     client: Any,
     model: str,
@@ -264,6 +292,14 @@ class CopilotQuizService:
         relay_cfg = _resolve_relay_llm_config()
         relay_client = _relay_client()
         if relay_cfg and relay_client is not None:
+            # Auto-select a live worker model when none is pinned; an empty
+            # model would be rejected by the backend ("model '' does not exist").
+            model = _resolve_relay_model(relay_client, relay_cfg["model"])
+            if not model:
+                raise RuntimeError(
+                    "No llm-worker model is available for relay quiz generation; "
+                    "start an LLM worker or pin TOOLBOX_QUIZ_LLM_MODEL."
+                )
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -271,7 +307,7 @@ class CopilotQuizService:
             try:
                 return _relay_chat_completion(
                     relay_client,
-                    relay_cfg["model"],
+                    model,
                     messages,
                     timeout_sec=max(float(timeout_sec), 90.0),
                 )
