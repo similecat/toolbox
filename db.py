@@ -290,6 +290,14 @@ def get_api_key() -> str:
 def set_api_key(new_key: str):
     """Update the shared REST API key."""
     set_setting("api_key", new_key.strip())
+    # Invalidate the app-level memoized-key cache immediately so the change
+    # takes effect without waiting for the TTL.
+    try:
+        import app as app_module
+
+        app_module.invalidate_api_key_cache()
+    except Exception:
+        pass
 
 
 def get_peer_signing_secret() -> str:

@@ -20,8 +20,10 @@ import os
 import secrets
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
+from typing import Any, Dict
 from urllib.parse import urlparse
 
 import requests
@@ -95,20 +97,47 @@ def extract_api_key() -> str:
         if len(parts) == 2 and parts[0].lower() in ("bearer", "apikey", "token"):
             return parts[1].strip()
 
-    query_key = request.args.get("api_key")
-    if query_key:
-        return query_key.strip()
-
+    # NOTE: the api_key query param is intentionally NOT accepted: it leaks
+    # secrets into access logs, and reading request.args parses the query
+    # string on every request (hot path for the global auth gate).
     return ""
 
 
 def has_valid_api_key() -> bool:
-    """Validate provided API key against the configured shared service API key."""
+    """Validate provided API key against the configured shared service API key.
+
+    The configured key is memoized (invalidated on change) so the global
+    per-request auth gate does not hit SQLite on every call.
+    """
     provided = extract_api_key()
-    expected = job_db.get_api_key()
-    if not provided or not expected:
+    if not provided:
+        return False
+    expected = get_cached_api_key()
+    if not expected:
         return False
     return hmac.compare_digest(provided, expected)
+
+
+_api_key_cache: Dict[str, Any] = {"value": None, "ts": 0.0}
+_API_KEY_CACHE_TTL_SEC = 30.0
+
+
+def get_cached_api_key() -> str:
+    """Return the shared service API key, memoized for _API_KEY_CACHE_TTL_SEC."""
+    now = time.monotonic()
+    cached = _api_key_cache.get("value")
+    if cached is not None and (now - float(_api_key_cache.get("ts", 0.0))) < _API_KEY_CACHE_TTL_SEC:
+        return str(cached)
+    value = str(job_db.get_api_key() or "")
+    _api_key_cache["value"] = value
+    _api_key_cache["ts"] = now
+    return value
+
+
+def invalidate_api_key_cache() -> None:
+    """Drop the memoized API key (called when the key is changed)."""
+    _api_key_cache["value"] = None
+    _api_key_cache["ts"] = 0.0
 
 
 def get_current_user():
