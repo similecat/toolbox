@@ -83,6 +83,61 @@ class RelayClient:
             else:
                 self._ssl_context = ssl._create_unverified_context()
 
+    def _probe_auth_wsgi(self, body: bytes) -> Tuple[int, str]:
+        """Send an empty relay call in-process; return (status_code, code).
+
+        Used to fail fast on an invalid API key before peer discovery. The
+        probe targets a syntactically valid (but nonexistent) service type so
+        the request passes routing and fails at peer discovery (503) with a
+        valid key, or at the auth gate (401) with a bad key.
+        """
+        import io
+
+        try:
+            from werkzeug.test import Client as WerkzeugClient
+            from werkzeug.wrappers import Response as WerkzeugResponse
+        except ImportError:
+            from werkzeug.test import Client as WerkzeugClient  # type: ignore[no-redef]
+            from werkzeug.wrappers import Response as WerkzeugResponse  # type: ignore[no-redef]
+
+        environ_overrides = {
+            "REQUEST_METHOD": "POST",
+            "CONTENT_TYPE": "application/json",
+            "CONTENT_LENGTH": str(len(body)),
+            "HTTP_X_API_KEY": self.api_key,
+            "wsgi.url_scheme": "http",
+        }
+        client = WerkzeugClient(self._wsgi_app, WerkzeugResponse)
+        resp = client.post(
+            "/peer/v1/proxy/service/__probe__/__probe__",
+            data=io.BytesIO(body),
+            environ_overrides=environ_overrides,
+        )
+        code = ""
+        if resp.status_code >= 400:
+            try:
+                code = str(json.loads(resp.get_data().decode("utf-8", errors="replace")).get("code") or "")
+            except Exception:
+                code = ""
+        return resp.status_code, code
+
+    def _probe_auth_http(self, body: bytes) -> int:
+        """Send an empty relay call over HTTP; return the status code (0 on error)."""
+        url = f"{self.base_url}/peer/v1/proxy/service/__probe__/__probe__"
+        headers = {
+            "Content-Type": "application/json",
+            "X-API-Key": self.api_key,
+            "User-Agent": "ToolboxRelayClient/1.0",
+        }
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=min(10.0, self.timeout), context=self._ssl_context) as resp:
+                return resp.status
+        except urllib.error.HTTPError as http_err:
+            return http_err.code
+        except Exception:
+            return 0
+
     def _post(self, subpath: str, body: bytes, *, timeout: float) -> Dict[str, Any]:
         if self._wsgi_app is not None:
             return self._post_wsgi(subpath, body, timeout=timeout)
@@ -133,19 +188,19 @@ class RelayClient:
 
         environ_overrides = {
             "REQUEST_METHOD": "POST",
-            "PATH_INFO": urllib.parse.urlparse(subpath).path,
-            "QUERY_STRING": urllib.parse.urlparse(subpath).query,
             "CONTENT_TYPE": "application/json",
             "CONTENT_LENGTH": str(len(body)),
             "HTTP_X_API_KEY": self.api_key,
             "wsgi.url_scheme": "http",
         }
+        parsed = urllib.parse.urlparse(subpath)
         client = WerkzeugClient(self._wsgi_app, WerkzeugResponse)
         try:
             resp = client.post(
-                subpath,
+                parsed.path,
+                query_string=parsed.query,
                 data=io.BytesIO(body),
-                headers=environ_overrides,
+                environ_overrides=environ_overrides,
             )
         except Exception as exc:
             raise RelayClientError(
@@ -191,6 +246,20 @@ class RelayClient:
         op = str(operation or "").strip()
         if not stype or not op:
             raise RelayClientError("service_type and operation are required", status_code=400)
+
+        # Fail fast on auth before touching peer discovery: an invalid key
+        # must surface as 401, not as a misleading 503 relay_no_peers.
+        probe_body = b"{}"
+        if self._wsgi_app is not None:
+            status, _code = self._probe_auth_wsgi(probe_body)
+        else:
+            status = self._probe_auth_http(probe_body)
+        if status == 401:
+            raise RelayClientError(
+                "Relay authentication failed: the shared service API key is invalid",
+                status_code=401,
+                code="relay_unauthorized",
+            )
 
         workers = _candidate_workers(stype, capability, model)
         if not workers:
