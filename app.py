@@ -1033,10 +1033,19 @@ def _init_relay_client() -> None:
     so server-hosted tools (epub quizzes, chat) can call NAT-bound workers."""
     server_url = (os.environ.get("TOOLBOX_SERVER_URL") or "").strip()
     if not server_url:
-        # No explicit external URL configured: fall back to the loopback address
-        # of this very server (the relay endpoints are local routes).
-        port = os.environ.get("TOOLBOX_PORT", "443")
-        server_url = f"http://127.0.0.1:{port}"
+        # No explicit external URL configured: call this very server's relay
+        # routes in-process (no network hop). The relay endpoints are plain
+        # Flask routes — routing through nginx would require re-terminating
+        # TLS on 443 and re-opening the public port unnecessarily.
+        try:
+            app.extensions["relay_client"] = RelayClient(
+                server_url="http://localhost",
+                api_key=job_db.get_api_key(),
+                wsgi_app=app,
+            )
+        except Exception:
+            app.extensions["relay_client"] = None
+        return
     try:
         app.extensions["relay_client"] = RelayClient(
             server_url=server_url.rstrip("/"),

@@ -26,9 +26,18 @@ class RelayClientError(RuntimeError):
 
 
 def _candidate_workers(service_type: str, capability: Optional[str], model: Optional[str]) -> List[str]:
-    from flask import current_app
+    from flask import current_app, has_app_context
 
-    with current_app.app_context():
+    try:
+        # current_app is bound whenever a request context exists; outside any
+        # context (in-process WSGI dispatch, tests) fall back to the app object.
+        app_obj = current_app._get_current_object()
+    except RuntimeError:
+        import app as app_module
+
+        app_obj = app_module.app
+
+    with app_obj.app_context():
         store = get_service_store()
         result = store.discover_service_peers(
             service_type,
@@ -56,6 +65,7 @@ class RelayClient:
         verify_ssl: bool = False,
         ca_cert: Optional[str] = None,
         timeout: float = 120.0,
+        wsgi_app: Any = None,
     ) -> None:
         import ssl
 
@@ -65,6 +75,7 @@ class RelayClient:
         self.base_url = server_url.rstrip("/")
         self.api_key = api_key.strip()
         self.timeout = max(1.0, float(timeout))
+        self._wsgi_app = wsgi_app
         self._ssl_context = None
         if parsed.scheme == "https":
             if verify_ssl or ca_cert:
@@ -73,6 +84,8 @@ class RelayClient:
                 self._ssl_context = ssl._create_unverified_context()
 
     def _post(self, subpath: str, body: bytes, *, timeout: float) -> Dict[str, Any]:
+        if self._wsgi_app is not None:
+            return self._post_wsgi(subpath, body, timeout=timeout)
         url = f"{self.base_url}{subpath}"
         headers = {
             "Content-Type": "application/json",
@@ -101,6 +114,63 @@ class RelayClient:
         except Exception as exc:
             raise RelayClientError(
                 f"Relay network failure ({url}): {type(exc).__name__}: {exc}"
+            ) from exc
+
+    def _post_wsgi(self, subpath: str, body: bytes, *, timeout: float) -> Dict[str, Any]:
+        """Dispatch the relay call in-process through the WSGI app (no network).
+
+        Used when the relay client runs inside the same Flask process as the
+        relay endpoints; avoids re-terminating TLS on the public port.
+        """
+        import io
+
+        try:
+            from werkzeug.test import Client as WerkzeugClient
+            from werkzeug.wrappers import Response as WerkzeugResponse
+        except ImportError:
+            from werkzeug.test import Client as WerkzeugClient  # type: ignore[no-redef]
+            from werkzeug.wrappers import Response as WerkzeugResponse  # type: ignore[no-redef]
+
+        environ_overrides = {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": urllib.parse.urlparse(subpath).path,
+            "QUERY_STRING": urllib.parse.urlparse(subpath).query,
+            "CONTENT_TYPE": "application/json",
+            "CONTENT_LENGTH": str(len(body)),
+            "HTTP_X_API_KEY": self.api_key,
+            "wsgi.url_scheme": "http",
+        }
+        client = WerkzeugClient(self._wsgi_app, WerkzeugResponse)
+        try:
+            resp = client.post(
+                subpath,
+                data=io.BytesIO(body),
+                headers=environ_overrides,
+            )
+        except Exception as exc:
+            raise RelayClientError(
+                f"Relay in-process dispatch failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        raw = resp.get_data()
+        if resp.status_code >= 400:
+            err_body = raw.decode("utf-8", errors="replace")[:400]
+            try:
+                parsed_err = json.loads(err_body)
+                err_msg = str(parsed_err.get("error") or err_body)
+                code = str(parsed_err.get("code") or "relay_error")
+            except Exception:
+                err_msg = err_body
+                code = "relay_error"
+            raise RelayClientError(
+                f"Relay HTTP {resp.status_code}: {err_msg}",
+                status_code=resp.status_code,
+                code=code,
+            )
+        try:
+            return json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            raise RelayClientError(
+                f"Relay response was not JSON: {type(exc).__name__}: {exc}"
             ) from exc
 
     def relay_call(
