@@ -33,6 +33,12 @@ dist/
 # Large model files (too big for GitHub)
 VibeVoice/models/
 
+# Central secrets (SSH usernames/passwords, API keys, cached machine list)
+# machine_list.json is written by fetch_machine_list.py and also contains
+# server inventory data — never commit either.
+secrets.json
+machine_list.json
+
 # EPUB Reader vaults, local prod vault backups & frontend node_modules
 vault/
 backups/
