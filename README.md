@@ -217,6 +217,7 @@ python tts_worker.py --base_url https://byang.japaneast.cloudapp.azure.com --api
 | `--idle_timeout` | `60` | Seconds of idle time before unloading model from memory |
 | `--cfg_scale` | `1.3` | CFG scale for generation |
 | `--seed` | `None` | Random seed for reproducibility |
+| `--no_relay` | Off | Disable the reverse-channel relay loop (NAT-relayed `synthesize`/`list_voices` RPC through the web server) |
 
 ---
 
@@ -351,7 +352,7 @@ POST /peer/v1/proxy/... ────────────► RelayRouter queu
 
 A single LLM worker process registers **two** service categories on the fleet, bridging any locally-running OpenAI-compatible inference server (e.g. the Qwen4-35B-A3B deployment served by Basalt):
 
-- **`llm-worker` (P2P proxy)** — the Toolbox mesh worker. Must declare `capabilities.models[]` (`{name, slug, size, quantization, context_length, api_style, ...}`) at registration and heartbeat; the server rejects payloads without models. Models are probed live from `{inference_url}/v1/models` at startup and every `--model-refresh-sec` (default 300s), so hot-swapped models update without a restart. P2P operations: `list_models`, `proxy_chat` (raw OpenAI `/v1/chat/completions` passthrough incl. streaming bodies), and `proxy_raw` (arbitrary path passthrough).
+- **`llm-worker` (P2P proxy)** — the Toolbox mesh worker. Must declare `capabilities.models[]` (`{name, slug, size, quantization, context_length, api_style, ...}`) at registration and heartbeat; the server rejects payloads without models. Models are probed live from `{inference_url}/v1/models` at startup and every `--model-refresh-sec` (default 300s), so hot-swapped models update without a restart. P2P operations: `list_models`, `proxy_chat` (raw OpenAI `/v1/chat/completions` passthrough incl. streaming bodies), and `proxy_raw` (arbitrary path passthrough). The reverse-channel **relay loop is enabled by default** (`--no-relay` disables it): the worker long-polls `/api/services/relay/poll` so NAT-bound machines still receive `proxy_chat`/`proxy_raw` RPC calls through the web server, and advertises `capabilities.transport = ["p2p", "relay"]`.
 - **`llm-inference` (direct Basalt)** — direct registration of the inference backend itself: exposes the backend's **own port** (no P2P server) with `loopback` / `lan_ipv4` / `ipv6` / `public` scoped endpoints (`api_prefix=/v1`), carries live `/health` status in `capabilities.backend_health`, and stores the backend API key in `capabilities.backend_api_key`. **Every authenticated Toolbox client (logged-in web user or shared API key) can read the backend key** from `/api/services`, `/api/services/discover/llm-inference`, and `/api/services/<worker_id>` responses (top-level `backend_api_key` field); the Worker & Service Discovery page shows a click-to-copy 🔑 chip.
 - **Discovery by model**: `GET /api/services?service_type=llm-worker&model=Qwen4-35B-A3B`, `GET /api/services/discover/llm-worker?model=qwen4-35b-a3b`, or capability syntax `?capability=model:qwen4-35b-a3b`.
 - **Boot-time auto-start**: `--install-service` registers a systemd unit (`toolbox-llm-worker.service`) on Linux or a `/SC ONSTART` Scheduled Task (`ToolboxLLMWorker`, with API keys stored in `worker.env` instead of the task command line) on Windows — both start with the machine, with no logon required.

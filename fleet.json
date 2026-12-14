@@ -12,7 +12,7 @@
           "unit": "toolbox",
           "upgrade": {
             "type": "none",
-            "description": "Code updates flow through Git: push to the 'prod' branch, then on the server run 'sudo bash /opt/toolbox/redeploy.sh' (git mode pulls prod and rsyncs). Do NOT use fleet_deploy 'bash --local' here: it would rsync --delete from an incomplete temp dir. Restart-only operations (stop/start/restart) are fully supported."
+            "description": "Code updates flow through Git: push to the 'prod' branch, then on the server run 'sudo bash /opt/toolbox/redeploy.sh' (git mode pulls prod and rsyncs). Redeploy also regenerates the nginx relay locations (buffering off + 900s timeouts for /api/services/relay/ and /peer/v1/proxy/) via setup_nginx.sh. Restart-only operations (stop/start/restart) are fully supported."
           }
         },
         {
@@ -72,7 +72,7 @@
           "upgrade": {
             "type": "script",
             "script": "clients/llm_worker.py",
-            "description": "Upload clients/llm_worker.py and clients/worker_sdk.py to /opt/toolbox-llm-worker/ (sudo), then restart toolbox-llm-worker."
+            "description": "Upload clients/llm_worker.py and clients/worker_sdk.py (relay-enabled SDK) to /opt/toolbox-llm-worker/ (sudo), then restart toolbox-llm-worker. The worker long-polls /api/services/relay/poll for NAT-relayed RPC (proxy_chat etc.); disable with --no-relay."
           }
         },
         {

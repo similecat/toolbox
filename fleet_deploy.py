@@ -421,8 +421,16 @@ def _upload_and_restart(conn: MachineConn, svc: Dict[str, Any], upgrade: Dict[st
             rc0, _, err0 = conn.sudo_run(f"rm -rf {shlex.quote(tmp_dir)} && mkdir -p {shlex.quote(tmp_dir)} && chmod 777 {shlex.quote(tmp_dir)}")
             if rc0 != 0:
                 return False, f"{name}: could not create temp dir {tmp_dir}: {(err0 or '').strip()}"
+            script_dir = local.parent
             for fname in files:
-                src = local if fname == local.name else PROJECT_ROOT / script_rel.replace(local.name, fname)
+                # Resolve each worker file relative to the upgrade script's
+                # directory (e.g. clients/llm_worker.py -> clients/worker_sdk.py),
+                # falling back to the project root for explicit repo paths.
+                src = script_dir / fname
+                if not src.is_file():
+                    src = PROJECT_ROOT / fname
+                if not src.is_file():
+                    src = local if fname == local.name else PROJECT_ROOT / script_rel.replace(local.name, fname)
                 if not src.is_file():
                     return False, f"{name}: file to upload missing: {src}"
                 conn.put_file(src, f"{tmp_dir}/{fname}")

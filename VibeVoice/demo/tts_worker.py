@@ -470,6 +470,7 @@ def create_tts_worker_runtime(
     p2p_scheme: str = "http",
     p2p_certfile: Optional[str] = None,
     p2p_keyfile: Optional[str] = None,
+    enable_relay: bool = True,
 ) -> ToolboxWorkerRuntime:
     """Create and configure a ToolboxWorkerRuntime for the VibeVoice TTS service."""
     model_cfg = {
@@ -494,6 +495,7 @@ def create_tts_worker_runtime(
         advertise_host=p2p_advertise_host,
         p2p_ssl_cert=p2p_certfile,
         p2p_ssl_key=p2p_keyfile,
+        enable_relay=enable_relay,
         capabilities={
             "languages": ["en", "zh", "zh-cn"],
             "speakers": {"en": "Alice", "zh": "Xinran"},
@@ -607,6 +609,7 @@ def run_worker(
     p2p_scheme: str = "http",
     p2p_certfile: Optional[str] = None,
     p2p_keyfile: Optional[str] = None,
+    enable_relay: bool = True,
 ) -> None:
     """Register with Service Discovery, serve P2P RPCs, and poll central TTS jobs."""
     global _LAST_MODEL_ACTIVITY
@@ -634,6 +637,7 @@ def run_worker(
         p2p_scheme=p2p_scheme,
         p2p_certfile=p2p_certfile,
         p2p_keyfile=p2p_keyfile,
+        enable_relay=enable_relay,
     )
 
     print("=" * 60)
@@ -821,6 +825,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Random seed for reproducibility (optional)",
     )
+    parser.add_argument(
+        "--no_relay",
+        action="store_true",
+        help="Disable the reverse-channel relay loop (RPC through the web server for NAT-bound workers)",
+    )
     return parser.parse_args()
 
 
@@ -847,6 +856,7 @@ def main() -> None:
         p2p_scheme=args.p2p_scheme,
         p2p_certfile=args.p2p_cert,
         p2p_keyfile=args.p2p_key,
+        enable_relay=not args.no_relay,
     )
 
 
