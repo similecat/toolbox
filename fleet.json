@@ -1,0 +1,94 @@
+{
+  "fleet": {
+    "byang.japaneast.cloudapp.azure.com": {
+      "description": "Production Azure VM (jasondev): Toolbox web app (Gunicorn+systemd 'toolbox', nginx) + auto_restart daemon. jason has NOPASSWD sudo.",
+      "os": "linux",
+      "sudo": "password",
+      "services": [
+        {
+          "name": "toolbox",
+          "description": "Web Toolbox Flask/Gunicorn HTTPS app (nginx terminates TLS on 443)",
+          "manager": "systemd",
+          "unit": "toolbox",
+          "upgrade": {
+            "type": "none",
+            "description": "Code updates flow through Git: push to the 'prod' branch, then on the server run 'sudo bash /opt/toolbox/redeploy.sh' (git mode pulls prod and rsyncs). Do NOT use fleet_deploy 'bash --local' here: it would rsync --delete from an incomplete temp dir. Restart-only operations (stop/start/restart) are fully supported."
+          }
+        },
+        {
+          "name": "auto-restart",
+          "description": "auto_restart.py daemon: daily 2AM git pull of prod branch + app restart",
+          "manager": "none",
+          "upgrade": {
+            "type": "none",
+            "description": "Passively tracks the prod branch; no explicit upgrade step needed (toolbox restart covers code changes made by redeploy.sh)."
+          }
+        }
+      ]
+    },
+    "192.168.0.116": {
+      "description": "yangbodeMacBook-Pro (MacBook server, macOS): Machine Discovery agent as root LaunchDaemon.",
+      "os": "macos",
+      "sudo": "password",
+      "services": [
+        {
+          "name": "machine-agent",
+          "description": "Toolbox Machine Discovery agent (heartbeat to /api/machines)",
+          "manager": "launchd",
+          "label": "com.toolbox.machine-agent",
+          "plist": "/Library/LaunchDaemons/com.toolbox.machine-agent.plist",
+          "agent_dir": "/Library/ToolboxAgent",
+          "agent_script": "machine_agent.py",
+          "upgrade": {
+            "type": "script",
+            "script": "clients/machine_agent.py",
+            "description": "Upload clients/machine_agent.py to /Library/ToolboxAgent/machine_agent.py (sudo), then reboot the LaunchDaemon."
+          }
+        }
+      ]
+    },
+    "192.168.0.132": {
+      "description": "nick (Ubuntu 24.04, simon): Basalt Qwen4-35B-A3B inference backend + Toolbox LLM worker + Machine Discovery agent.",
+      "os": "linux",
+      "sudo": "password",
+      "services": [
+        {
+          "name": "basalt",
+          "description": "Basalt inference server serving Qwen4-35B-A3B on 127.0.0.1:8080",
+          "manager": "systemd",
+          "unit": "basalt",
+          "upgrade": {
+            "type": "none",
+            "description": "Versioned install at /home/simon/basalt-v0.7.3-linux-x64; upgrade by installing a new version and editing /etc/systemd/system/basalt.service, then 'sudo systemctl daemon-reload'."
+          }
+        },
+        {
+          "name": "toolbox-llm-worker",
+          "description": "Toolbox LLM worker (P2P bridge + direct Basalt llm-inference registration)",
+          "manager": "systemd",
+          "unit": "toolbox-llm-worker",
+          "worker_dir": "/opt/toolbox-llm-worker",
+          "worker_files": ["llm_worker.py", "worker_sdk.py"],
+          "upgrade": {
+            "type": "script",
+            "script": "clients/llm_worker.py",
+            "description": "Upload clients/llm_worker.py and clients/worker_sdk.py to /opt/toolbox-llm-worker/ (sudo), then restart toolbox-llm-worker."
+          }
+        },
+        {
+          "name": "machine-agent",
+          "description": "Toolbox Machine Discovery agent (heartbeat to /api/machines, checks tcp:8080)",
+          "manager": "systemd",
+          "unit": "toolbox-machine-agent",
+          "worker_dir": "/opt/toolbox-agent",
+          "worker_files": ["machine_agent.py"],
+          "upgrade": {
+            "type": "script",
+            "script": "clients/machine_agent.py",
+            "description": "Upload clients/machine_agent.py to /opt/toolbox-agent/machine_agent.py (sudo), then restart toolbox-machine-agent."
+          }
+        }
+      ]
+    }
+  }
+}

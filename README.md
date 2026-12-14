@@ -339,6 +339,58 @@ python clients/llm_worker.py --server ... --api-key <API_KEY> --service-password
 
 ---
 
+## Fleet Deployment & Service Management (`fleet_deploy.py` + `fleet.json`)
+
+All machines and the services running on them are declared in **`fleet.json`** (committed). The orchestrator **`fleet_deploy.py`** reads fleet definitions from `fleet.json` and credentials (SSH users/passwords, sudo passwords, API keys) from the git-ignored `secrets.json` via `secrets_manager.py`.
+
+> **⚠️ MANDATORY MAINTENANCE RULE:** **Every time you add a new service or a new machine to the fleet, you MUST update `fleet.json` (and add the machine's SSH/sudo credentials to `secrets.json`) so `fleet_deploy.py` keeps managing the complete fleet correctly.** An unregistered machine/service is invisible to `status`, `stop`, `upgrade`, and `start` operations.
+
+### Current fleet (as detected & registered)
+
+| Machine | OS | Services | Manager |
+|---|---|---|---|
+| `byang.japaneast.cloudapp.azure.com` (jasondev, prod) | Ubuntu | `toolbox` (Gunicorn+nginx HTTPS app) | systemd `toolbox` |
+| | | `auto-restart` (daily 2AM prod-branch puller) | none (passive daemon) |
+| `192.168.0.116` (yangbodeMacBook-Pro) | macOS | `machine-agent` (Machine Discovery agent) | launchd `com.toolbox.machine-agent` (LaunchDaemon, root) |
+| `192.168.0.132` (nick) | Ubuntu 24.04 | `basalt` (Qwen4-35B-A3B inference on 127.0.0.1:8080) | systemd `basalt` |
+| | | `toolbox-llm-worker` (LLM worker P2P + direct Basalt registration) | systemd `toolbox-llm-worker` |
+| | | `machine-agent` (Machine Discovery agent, checks tcp:8080) | systemd `toolbox-machine-agent` |
+
+### Commands
+
+```bash
+pip install paramiko        # one-time requirement for fleet_deploy.py
+
+python fleet_deploy.py status                          # live status of every service on every machine
+python fleet_deploy.py status --machine 192.168.0.132 # filter to one machine
+python fleet_deploy.py stop  --service basalt          # stop one service (sudo via secrets.json)
+python fleet_deploy.py start --service basalt          # start one service
+python fleet_deploy.py restart --machine 192.168.0.116 # restart everything on one machine
+python fleet_deploy.py upgrade                         # upgrade all script-upgradable services fleet-wide
+python fleet_deploy.py all stop                        # stop the entire fleet
+python fleet_deploy.py all upgrade                     # upgrade the entire fleet
+python fleet_deploy.py all start                       # start the entire fleet
+```
+
+Exit code is non-zero if any operation failed, so it is CI/cron friendly.
+
+### How upgrades work per service type
+
+- **`upgrade.type = "script"`** (systemd/launchd worker services): `fleet_deploy.py` uploads the listed local script file(s) (e.g. `clients/machine_agent.py`, `clients/llm_worker.py` + `clients/worker_sdk.py`) into the service's `worker_dir`/`agent_dir` via SFTP + `sudo install`, then restarts the unit/daemon and verifies it came back active/running.
+- **`upgrade.type = "bash"`**: uploads the script (+ any `include` files) to the remote machine and runs it with sudo. **Safety rule:** a `bash` upgrade with `--local` args is refused unless an `include` list is provided, because `redeploy.sh --local` rsyncs `--delete` from the script's own directory and would wipe a remote app dir it was not run from.
+- **`upgrade.type = "none"`**: manual process, described in the service's `upgrade.description`. Examples:
+  - **prod `toolbox` app**: code flows through Git — push to the `prod` branch, then on the server run `sudo bash /opt/toolbox/redeploy.sh` (git mode). `auto_restart` also pulls `prod` daily at 2:00 AM.
+  - **`basalt`**: versioned install under `/home/simon/basalt-v<ver>-linux-x64`; upgrade by installing a new version, editing `/etc/systemd/system/basalt.service`, then `sudo systemctl daemon-reload`.
+
+### Adding a new machine or service — checklist
+
+1. Add SSH (and sudo) credentials for the machine to `secrets.json` under `servers` (git-ignored; see `secrets.example.json` for shape).
+2. Add the machine (or a new `services[]` entry on an existing machine) to `fleet.json` with: `name`, `description`, `manager` (`systemd` | `launchd` | `none`), the unit/label/plist identifiers, and an `upgrade` block (`type`, `script`, `worker_dir`/`agent_dir`, `worker_files`).
+3. Verify with `python fleet_deploy.py status --machine <host>` that the new entry is detected, then exercise `stop`/`start` on it once.
+4. Commit the `fleet.json` change (and the updated `secrets.example.json` shape if the schema grew). **Never commit `secrets.json`.**
+
+---
+
 ## Auto-Restart Monitor
 
 The `auto_restart.py` daemon monitors the standalone app and pulls updates daily at 2:00 AM from `prod`:

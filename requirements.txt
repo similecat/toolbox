@@ -6,3 +6,4 @@ gunicorn
 gevent
 zope.event
 waitress
+paramiko
