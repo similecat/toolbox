@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Toolbox Chat</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: #0f1117; color: #e6e6e6; height: 100vh; display: flex; }
+  #sidebar { width: 260px; background: #161a23; border-right: 1px solid #232838; display: flex; flex-direction: column; }
+  #sidebar header { padding: 14px; display: flex; gap: 8px; align-items: center; }
+  #sidebar header h1 { font-size: 16px; margin: 0; flex: 1; }
+  #new-chat { background: #2f6feb; border: none; color: #fff; border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+  #session-list { flex: 1; overflow-y: auto; padding: 8px; }
+  .session-item { padding: 8px 10px; border-radius: 6px; cursor: pointer; margin-bottom: 4px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .session-item:hover { background: #1e2430; }
+  .session-item.active { background: #22304a; }
+  #main { flex: 1; display: flex; flex-direction: column; }
+  #topbar { padding: 10px 16px; border-bottom: 1px solid #232838; display: flex; gap: 10px; align-items: center; }
+  #model-select { background: #161a23; color: #e6e6e6; border: 1px solid #2c3345; border-radius: 6px; padding: 6px 8px; }
+  #status { font-size: 12px; color: #8b93a7; }
+  #messages { flex: 1; overflow-y: auto; padding: 18px 8%; display: flex; flex-direction: column; gap: 12px; }
+  .msg { max-width: 85%; padding: 10px 14px; border-radius: 10px; white-space: pre-wrap; word-break: break-word; font-size: 14px; line-height: 1.5; }
+  .msg.user { align-self: flex-end; background: #2f6feb; }
+  .msg.assistant { align-self: flex-start; background: #1c2230; border: 1px solid #262d3f; }
+  .msg.error { align-self: flex-start; background: #3a1d24; border: 1px solid #5c2b34; color: #f0a6ae; }
+  #composer { padding: 14px 8%; display: flex; gap: 8px; border-top: 1px solid #232838; }
+  #input { flex: 1; resize: none; min-height: 44px; max-height: 160px; background: #161a23; color: #e6e6e6; border: 1px solid #2c3345; border-radius: 8px; padding: 10px; font: inherit; }
+  #send { background: #2f6feb; border: none; color: #fff; border-radius: 8px; padding: 0 18px; cursor: pointer; }
+  #send:disabled { opacity: 0.5; cursor: default; }
+  .empty-hint { color: #8b93a7; text-align: center; margin-top: 40px; font-size: 14px; }
+</style>
+</head>
+<body>
+  <div id="sidebar">
+    <header>
+      <h1>Chat</h1>
+      <button id="new-chat" type="button">+ New</button>
+    </header>
+    <div id="session-list"></div>
+  </div>
+  <div id="main">
+    <div id="topbar">
+      <select id="model-select"><option value="">Auto model</option></select>
+      <span id="status"></span>
+    </div>
+    <div id="messages"><div class="empty-hint">Select or create a chat, then send a message.</div></div>
+    <div id="composer">
+      <textarea id="input" placeholder="Send a message..."></textarea>
+      <button id="send" type="button">Send</button>
+    </div>
+  </div>
+<script>
+const CSRF_TOKEN = "{{ csrf_token }}";
+let currentSessionId = null;
+
+const $ = (id) => document.getElementById(id);
+
+function setStatus(text) { $("status").textContent = text || ""; }
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({"Content-Type": "application/json"}, opts.headers || {});
+  if (opts.method && opts.method !== "GET") headers["X-CSRF-Token"] = CSRF_TOKEN;
+  const resp = await fetch(path, Object.assign({}, opts, {headers}));
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+  return data;
+}
+
+function renderMessages(messages) {
+  const box = $("messages");
+  box.innerHTML = "";
+  if (!messages.length) {
+    box.innerHTML = '<div class="empty-hint">Send a message to start the conversation.</div>';
+    return;
+  }
+  for (const m of messages) {
+    const div = document.createElement("div");
+    if (m.role === "user") {
+      div.className = "msg user";
+      div.textContent = m.content;
+    } else if (m.error && !m.content) {
+      div.className = "msg error";
+      div.textContent = "Error: " + m.error;
+    } else {
+      div.className = "msg assistant";
+      div.textContent = m.content;
+    }
+    box.appendChild(div);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function appendMessage(msg) {
+  const box = $("messages");
+  const hint = box.querySelector(".empty-hint");
+  if (hint) hint.remove();
+  const div = document.createElement("div");
+  if (msg.role === "user") { div.className = "msg user"; div.textContent = msg.content; }
+  else if (msg.error && !msg.content) { div.className = "msg error"; div.textContent = "Error: " + msg.error; }
+  else { div.className = "msg assistant"; div.textContent = msg.content; }
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadSessions() {
+  const data = await api("/api/chat/sessions");
+  const list = $("session-list");
+  list.innerHTML = "";
+  for (const s of data.sessions) {
+    const item = document.createElement("div");
+    item.className = "session-item" + (s.id === currentSessionId ? " active" : "");
+    item.textContent = s.title || "New chat";
+    item.onclick = () => openSession(s.id);
+    list.appendChild(item);
+  }
+}
+
+async function openSession(id) {
+  currentSessionId = id;
+  const data = await api("/api/chat/sessions/" + id);
+  renderMessages(data.messages);
+  if (data.session && data.session.model) $("model-select").value = data.session.model;
+  loadSessions();
+}
+
+async function loadModels() {
+  try {
+    const data = await api("/api/chat/models");
+    const sel = $("model-select");
+    const current = sel.value;
+    sel.innerHTML = '<option value="">Auto model</option>';
+    for (const m of data.models) {
+      const opt = document.createElement("option");
+      opt.value = m.name;
+      opt.textContent = m.name;
+      sel.appendChild(opt);
+    }
+    if (current) sel.value = current;
+  } catch (err) {
+    setStatus("");
+  }
+}
+
+async function newChat() {
+  const data = await api("/api/chat/sessions", {method: "POST", body: JSON.stringify({})});
+  currentSessionId = data.session.id;
+  renderMessages([]);
+  loadSessions();
+}
+
+async function sendMessage() {
+  const text = $("input").value.trim();
+  if (!text) return;
+  if (!currentSessionId) {
+    const data = await api("/api/chat/sessions", {method: "POST", body: JSON.stringify({})});
+    currentSessionId = data.session.id;
+    renderMessages([]);
+  }
+  $("input").value = "";
+  $("send").disabled = true;
+  appendMessage({role: "user", content: text});
+  appendMessage({role: "assistant", content: "…", error: null});
+  const thinking = $("messages").lastChild;
+  setStatus("Waiting for LLM worker via relay…");
+  try {
+    const model = $("model-select").value;
+    const body = {content: text};
+    if (model) body.model = model;
+    const data = await api("/api/chat/sessions/" + currentSessionId + "/messages", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    thinking.replaceWith(Object.assign(document.createElement("div"), {
+      className: "msg assistant",
+      textContent: data.message.content,
+    }));
+    if (data.model) $("model-select").value = data.model;
+    loadSessions();
+  } catch (err) {
+    thinking.className = "msg error";
+    thinking.textContent = "Error: " + err.message;
+  } finally {
+    setStatus("");
+    $("send").disabled = false;
+    $("messages").scrollTop = $("messages").scrollHeight;
+  }
+}
+
+$("new-chat").onclick = newChat;
+$("send").onclick = sendMessage;
+$("input").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); sendMessage(); }
+});
+
+loadSessions();
+loadModels();
+</script>
+</body>
+</html>

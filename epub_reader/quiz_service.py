@@ -1,4 +1,4 @@
-"""Post-chapter active-recall quiz generator & grader (Copilot CLI + OpenAI-compatible HTTP LLM)."""
+"""Post-chapter active-recall quiz generator & grader (relay RPC LLM + HTTP LLM + Copilot CLI)."""
 from __future__ import annotations
 
 import datetime
@@ -14,6 +14,61 @@ from typing import Any, Callable, Dict, List, Optional
 import requests
 
 MAX_CHAPTER_PROMPT_CHARS = 32_000
+
+
+class RelayLlmError(RuntimeError):
+    """Raised when the reverse-channel relay LLM call fails."""
+
+
+def _relay_client():
+    """Resolve the relay RPC client registered by the Flask app, if available."""
+    try:
+        from flask import current_app, has_app_context
+
+        if has_app_context() and current_app.extensions.get("relay_client") is not None:
+            return current_app.extensions["relay_client"]
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_relay_llm_config() -> Optional[Dict[str, str]]:
+    """Relay LLM is preferred whenever a relay client is present; the model may be
+    pinned via TOOLBOX_QUIZ_LLM_MODEL / TOOLBOX_LLM_MODEL (matched against worker
+    model slugs on the LLM worker fleet)."""
+    model = (
+        os.environ.get("TOOLBOX_QUIZ_LLM_MODEL")
+        or os.environ.get("TOOLBOX_LLM_MODEL")
+        or ""
+    ).strip()
+    return {"model": model}
+
+
+def _relay_chat_completion(
+    client: Any,
+    model: str,
+    messages: List[Dict[str, str]],
+    *,
+    timeout_sec: float = 120.0,
+) -> str:
+    """Invoke an OpenAI chat completion through the web-server relay to llm-worker peers."""
+    body: Dict[str, Any] = {"model": model, "messages": messages, "temperature": 0.3}
+    payload = client.relay_chat(
+        "llm-worker",
+        body,
+        capability=(f"model:{model}" if model else None),
+        timeout=timeout_sec,
+    )
+    if not isinstance(payload, dict):
+        raise RelayLlmError(f"Relay LLM returned non-JSON payload ({type(payload).__name__})")
+    error = payload.get("error")
+    if error:
+        raise RelayLlmError(str(error))
+    try:
+        content = payload["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RelayLlmError(f"Relay LLM response missing choices[0].message.content: {exc}") from exc
+    return str(content or "")
 
 
 def _utc_iso_now() -> str:
@@ -173,6 +228,15 @@ class CopilotQuizService:
     """Generates and grades chapter quizzes via GitHub Copilot CLI or configured HTTP LLM API."""
 
     def get_status(self) -> Dict[str, Any]:
+        relay_cfg = _resolve_relay_llm_config()
+        relay_client = _relay_client()
+        if relay_cfg and relay_client is not None:
+            return {
+                "available": True,
+                "cliPath": f"relay-llm:{relay_cfg['model'] or 'auto'}",
+                "transport": "relay",
+            }
+
         http_cfg = _resolve_http_llm_config()
         if http_cfg:
             return {
@@ -190,12 +254,30 @@ class CopilotQuizService:
         return {
             "available": False,
             "reason": (
-                "Install/authenticate GitHub Copilot CLI (`copilot`) or set "
-                "TOOLBOX_LLM_API_KEY / OPENAI_API_KEY on the server to enable AI quizzes."
+                "No LLM backend available: start an llm-worker with relay enabled, "
+                "install/authenticate GitHub Copilot CLI (`copilot`), or set "
+                "TOOLBOX_LLM_API_KEY / OPENAI_API_KEY on the server."
             ),
         }
 
     def _invoke_model(self, system_prompt: str, user_prompt: str, timeout_sec: int = 75) -> str:
+        relay_cfg = _resolve_relay_llm_config()
+        relay_client = _relay_client()
+        if relay_cfg and relay_client is not None:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            try:
+                return _relay_chat_completion(
+                    relay_client,
+                    relay_cfg["model"],
+                    messages,
+                    timeout_sec=max(float(timeout_sec), 90.0),
+                )
+            except Exception as exc:
+                raise RuntimeError(f"Relay LLM call failed: {exc}") from exc
+
         http_cfg = _resolve_http_llm_config()
         if http_cfg:
             endpoint = f"{http_cfg['base_url']}/chat/completions"
@@ -251,18 +333,30 @@ class CopilotQuizService:
                 raise RuntimeError(stderr_msg)
             return proc.stdout or ""
 
+    def _relay_only(self) -> bool:
+        """True when relay is the exclusively configured LLM backend (no HTTP/CLI fallback)."""
+        return bool(_resolve_relay_llm_config() and _relay_client() is not None)
+
     def _run_structured_turn(
         self,
         system_prompt: str,
         user_prompt: str,
         validator: Callable[[Any], Dict[str, Any]],
     ) -> Dict[str, Any]:
-        first_raw = self._invoke_model(system_prompt, user_prompt)
+        try:
+            first_raw = self._invoke_model(system_prompt, user_prompt)
+        except Exception:
+            if self._relay_only():
+                # Relay-only mode: let the blueprint surface a clean 503 instead of retrying.
+                raise
+            raise
         if not first_raw.strip():
             raise RuntimeError("AI model returned an empty response")
         try:
             return validator(json.loads(extract_json_object_string(first_raw)))
         except Exception as first_err:
+            if self._relay_only():
+                raise RuntimeError(f"Relay LLM output failed validation: {first_err}") from first_err
             repair_prompt = (
                 f"{user_prompt}\n\nYour previous output failed JSON validation ({first_err}). "
                 "Output ONLY the corrected valid JSON object with no markdown fences."

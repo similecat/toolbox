@@ -193,6 +193,7 @@ def create_llm_worker_runtime(
     verify_ssl: bool = False,
     ca_cert: Optional[str] = None,
     enable_p2p_server: bool = True,
+    enable_relay: bool = True,
     quiet: bool = False,
 ) -> ToolboxWorkerRuntime:
     """Build the P2P 'llm-worker' runtime proxying `inference_url` for `models`."""
@@ -208,6 +209,7 @@ def create_llm_worker_runtime(
         "model_slugs": [str(m.get("slug") or _slugify(m.get("name"))) for m in models],
         "backend": inference_url,
         "proxy_timeout_sec": DEFAULT_PROXY_TIMEOUT_SEC,
+        "transport": ["p2p", "relay"] if enable_relay else ["p2p"],
     }
 
     runtime = ToolboxWorkerRuntime(
@@ -223,6 +225,7 @@ def create_llm_worker_runtime(
         listen_host=listen_host,
         listen_port=listen_port,
         enable_p2p_server=enable_p2p_server,
+        enable_relay=enable_relay,
         verify_ssl=verify_ssl,
         ca_cert=ca_cert,
         quiet=quiet,
@@ -646,6 +649,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not advertise the public-scope endpoint for the inference backend",
     )
+    p.add_argument(
+        "--no-relay",
+        action="store_true",
+        help="Disable the reverse-channel relay loop (RPC through the web server for NAT-bound workers)",
+    )
     p.add_argument("--verify-ssl", action="store_true", help="Verify central server TLS certificate")
     p.add_argument("--ca-cert", default=None, help="CA bundle for central server TLS verification")
     p.add_argument("--install-service", action="store_true", help="Install & start as boot-time auto-start service")
@@ -684,6 +692,7 @@ def run_worker(args: argparse.Namespace) -> int:
             inference_api_key=args.inference_api_key,
             max_concurrency=args.max_concurrency,
             heartbeat_interval=args.interval,
+            enable_relay=not args.no_relay,
             verify_ssl=args.verify_ssl,
             ca_cert=args.ca_cert,
             quiet=args.quiet,

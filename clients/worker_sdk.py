@@ -12,6 +12,7 @@ Every existing and future Toolbox worker service MUST run with ToolboxWorkerRunt
 """
 from __future__ import annotations
 
+import base64
 import collections
 import contextlib
 import ctypes
@@ -329,6 +330,8 @@ class WorkerTelemetry:
         self.failed_requests = 0
         self.p2p_requests = 0
         self.queue_jobs = 0
+        self.relay_requests = 0
+        self.relay_errors = 0
         self.outbound_p2p_calls = 0
         self.outbound_p2p_errors = 0
         self.active_tasks = 0
@@ -393,6 +396,8 @@ class WorkerTelemetry:
                     self.p2p_requests += 1
                 elif source == "queue":
                     self.queue_jobs += 1
+                elif source == "relay":
+                    self.relay_requests += 1
 
                 self.last_latency_ms = round(elapsed_ms, 3)
                 self._latencies_ms.append(elapsed_ms)
@@ -404,6 +409,8 @@ class WorkerTelemetry:
                     self.consecutive_failures = 0
                 else:
                     self.failed_requests += 1
+                    if source == "relay":
+                        self.relay_errors += 1
                     self.consecutive_failures += 1
                     self.last_error = err_msg
                     self.last_error_at = iso_now
@@ -444,6 +451,8 @@ class WorkerTelemetry:
                 "failed_requests": self.failed_requests,
                 "p2p_requests": self.p2p_requests,
                 "queue_jobs": self.queue_jobs,
+                "relay_requests": self.relay_requests,
+                "relay_errors": self.relay_errors,
                 "outbound_p2p_calls": self.outbound_p2p_calls,
                 "outbound_p2p_errors": self.outbound_p2p_errors,
                 "avg_latency_ms": avg_lat,
@@ -476,6 +485,7 @@ class PeerCallContext:
     headers: Dict[str, str]
     query_params: Dict[str, str]
     raw_body: bytes = b""
+    via_relay: bool = False
 
 
 @dataclass
@@ -501,6 +511,21 @@ class PeerInvocationError(RuntimeError):
     def __init__(self, message: str, *, status_code: int = 502) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+# ============================================================
+# Reverse-Channel Relay (NAT traversal through the central server)
+# ============================================================
+
+@dataclass
+class RelayCallResult:
+    """Outcome of one relay request executed on this worker."""
+
+    request_id: str
+    status_code: int
+    content_type: str = "application/octet-stream"
+    headers: Dict[str, str] = field(default_factory=dict)
+    body: bytes = b""
 
 
 # ============================================================
@@ -637,6 +662,8 @@ class ToolboxWorkerRuntime:
         p2p_ssl_key: Optional[str] = None,
         advertise_host: Optional[str] = None,
         extra_endpoints: Optional[List[Dict[str, Any]]] = None,
+        enable_relay: bool = False,
+        relay_wait_sec: float = 25.0,
         verify_ssl: bool = False,
         ca_cert: Optional[str] = None,
         quiet: bool = False,
@@ -670,6 +697,8 @@ class ToolboxWorkerRuntime:
         self.p2p_ssl_key = p2p_ssl_key
         self.advertise_host = advertise_host
         self.extra_endpoints = list(extra_endpoints or [])
+        self.enable_relay = bool(enable_relay)
+        self.relay_wait_sec = max(1.0, min(60.0, float(relay_wait_sec)))
         self.verify_ssl = verify_ssl
         self.ca_cert = ca_cert
         self.quiet = quiet
@@ -695,6 +724,8 @@ class ToolboxWorkerRuntime:
         self._hb_wake = threading.Event()
         self._hb_thread: Optional[threading.Thread] = None
         self._caps_dirty = False
+        self._relay_stop = threading.Event()
+        self._relay_thread: Optional[threading.Thread] = None
 
         self._control = _ControlPlaneClient(
             server_url=self.server_url,
@@ -786,6 +817,12 @@ class ToolboxWorkerRuntime:
                 "X-Worker-Id": self.worker_id,
                 "X-Worker-Lease": self._worker_lease_token,
             }
+
+    def relay_request_headers(self) -> Dict[str, str]:
+        """Lease headers + identity headers echoed back when relaying results."""
+        headers = self.worker_headers()
+        headers["X-Service-Type"] = self.service_type
+        return headers
 
     @property
     def bound_port(self) -> Optional[int]:
@@ -1009,6 +1046,86 @@ class ToolboxWorkerRuntime:
         )
         t.start()
         self._p2p_thread = t
+
+    def dispatch_operation(
+        self,
+        op_name: str,
+        raw_body: bytes,
+        *,
+        caller_worker_id: str = "",
+        caller_service_type: str = "",
+        headers: Optional[Dict[str, str]] = None,
+        query_params: Optional[Dict[str, str]] = None,
+        source: str = "p2p",
+        via_relay: bool = False,
+    ) -> PeerBinaryResponse:
+        """Shared operation dispatcher used by the direct P2P server and the relay loop."""
+        with self._state_lock:
+            handler = self._operations.get(op_name)
+        if handler is None:
+            return PeerBinaryResponse(
+                data=json.dumps(
+                    {"error": f"Operation '{op_name}' is not supported by service '{self.service_type}'"}
+                ).encode("utf-8"),
+                content_type="application/json",
+                status_code=404,
+            )
+
+        ctype = (headers or {}).get("content-type", "").lower()
+        payload: Dict[str, Any] = {}
+        if raw_body and ("application/json" in ctype or ctype == ""):
+            try:
+                decoded = json.loads(raw_body.decode("utf-8"))
+                if isinstance(decoded, dict):
+                    payload = decoded
+                else:
+                    payload = {"value": decoded}
+            except Exception as exc:
+                if "application/json" in ctype:
+                    return PeerBinaryResponse(
+                        data=json.dumps({"error": f"Invalid JSON payload: {exc}"}).encode("utf-8"),
+                        content_type="application/json",
+                        status_code=400,
+                    )
+
+        q_params = dict(query_params or {})
+        if not payload and q_params:
+            payload = dict(q_params)
+
+        ctx = PeerCallContext(
+            operation=op_name,
+            caller_worker_id=caller_worker_id or "external",
+            caller_service_type=caller_service_type or "external",
+            headers=dict(headers or {}),
+            query_params=q_params,
+            raw_body=raw_body,
+            via_relay=via_relay,
+        )
+
+        try:
+            with self.telemetry.track_task(source=source, operation=op_name):
+                result = handler(payload, ctx)
+        except ValueError as exc:
+            return PeerBinaryResponse(
+                data=json.dumps({"error": str(exc)}).encode("utf-8"),
+                content_type="application/json",
+                status_code=400,
+            )
+        except Exception as exc:
+            return PeerBinaryResponse(
+                data=json.dumps({"error": f"{type(exc).__name__}: {exc}"}).encode("utf-8"),
+                content_type="application/json",
+                status_code=500,
+            )
+
+        if isinstance(result, PeerBinaryResponse):
+            return result
+        if isinstance(result, (bytes, bytearray)):
+            return PeerBinaryResponse(data=bytes(result), content_type="application/octet-stream")
+        return PeerBinaryResponse(
+            data=json.dumps(result if result is not None else {"ok": True}).encode("utf-8"),
+            content_type="application/json",
+        )
 
     def _build_advertised_endpoints(self, protocol: str) -> List[Dict[str, Any]]:
         port = self._bound_port
@@ -1274,6 +1391,16 @@ class ToolboxWorkerRuntime:
             daemon=True,
         )
         self._hb_thread.start()
+
+        self._advertise_relay_capability()
+        if self.enable_relay:
+            self._relay_stop.clear()
+            self._relay_thread = threading.Thread(
+                target=self._relay_loop,
+                name=f"toolbox-relay-{self.worker_id}",
+                daemon=True,
+            )
+            self._relay_thread.start()
         return self
 
     def flush_heartbeat(self) -> None:
@@ -1287,6 +1414,158 @@ class ToolboxWorkerRuntime:
             return True
         except Exception:
             return False
+
+    # ------------------------------------------------------------
+    # Reverse-Channel Relay Loop (NAT traversal through the server)
+    # ------------------------------------------------------------
+
+    def _advertise_relay_capability(self) -> None:
+        with self._state_lock:
+            transports = list(self.capabilities.get("transport") or [])
+            wanted = ["relay"] if self.enable_relay else ["p2p"]
+            for item in wanted:
+                if item not in transports:
+                    transports.append(item)
+            self.capabilities["transport"] = transports
+            self._caps_dirty = True
+
+    def execute_relay_request(self, req: Dict[str, Any]) -> RelayCallResult:
+        """Execute one relayed peer request through the same dispatcher as direct P2P."""
+        rid = str(req.get("request_id") or "")
+        op_name = str(req.get("operation") or "").strip()
+        try:
+            raw_body = base64.b64decode(str(req.get("body_b64") or ""), validate=True)
+        except Exception as exc:
+            return RelayCallResult(
+                request_id=rid,
+                status_code=400,
+                content_type="application/json",
+                body=json.dumps({"error": f"Invalid relay body_b64: {exc}"}).encode("utf-8"),
+            )
+
+        req_headers = req.get("headers") if isinstance(req.get("headers"), dict) else {}
+        caller = req.get("caller") if isinstance(req.get("caller"), dict) else {}
+        headers = {str(k).lower(): str(v) for k, v in req_headers.items()}
+        caller_wid = str(caller.get("worker_id") or "relay-caller").strip() or "relay-caller"
+        caller_stype = str(caller.get("service_type") or "external").strip() or "external"
+
+        result = self.dispatch_operation(
+            op_name,
+            raw_body,
+            caller_worker_id=caller_wid,
+            caller_service_type=caller_stype,
+            headers=headers,
+            source="relay",
+            via_relay=True,
+        )
+        return RelayCallResult(
+            request_id=rid,
+            status_code=result.status_code,
+            content_type=result.content_type,
+            headers=result.headers,
+            body=result.body,
+        )
+
+    def _relay_loop(self) -> None:
+        consecutive_errors = 0
+        while not self._relay_stop.is_set():
+            try:
+                code, _headers, raw_body = self._control.request(
+                    "GET",
+                    f"/api/services/relay/poll?wait_sec={int(self.relay_wait_sec)}",
+                    extra_headers=self.relay_request_headers(),
+                )
+                if code == 205:
+                    # Lease invalidated -> re-register, then keep polling.
+                    self._send_register()
+                    consecutive_errors = 0
+                    continue
+                if code != 200:
+                    raise RuntimeError(f"Relay poll failed (HTTP {code})")
+
+                data = json.loads(raw_body.decode("utf-8"))
+                batch = data.get("requests") or []
+                consecutive_errors = 0
+                if not batch:
+                    continue
+
+                results: List[Dict[str, Any]] = []
+                for req in batch[:32]:
+                    if self._relay_stop.is_set():
+                        break
+                    call_res = self.execute_relay_request(req)
+                    results.append(
+                        {
+                            "request_id": call_res.request_id,
+                            "status_code": call_res.status_code,
+                            "content_type": call_res.content_type,
+                            "headers": call_res.headers,
+                            "body_b64": base64.b64encode(call_res.body).decode("ascii"),
+                        }
+                    )
+
+                if results:
+                    try:
+                        code2, _h2, body2 = self._control.request(
+                            "POST",
+                            "/api/services/relay/result",
+                            payload={"results": results},
+                            extra_headers=self.relay_request_headers(),
+                        )
+                        if code2 != 200 and not self.quiet:
+                            print(
+                                f"[WorkerSDK] Relay result postback warning (HTTP {code2}): "
+                                f"{body2.decode('utf-8', errors='replace')[:160]}",
+                                file=sys.stderr,
+                            )
+                    except Exception as exc:
+                        if not self.quiet:
+                            print(f"[WorkerSDK] Relay result postback error: {exc}", file=sys.stderr)
+            except Exception as exc:
+                if self._relay_stop.is_set():
+                    break
+                consecutive_errors += 1
+                if not self.quiet:
+                    print(
+                        f"[WorkerSDK] Relay loop warning ({consecutive_errors}): {exc}",
+                        file=sys.stderr,
+                    )
+                backoff = min(15.0, 1.0 * (2 ** min(consecutive_errors - 1, 4)))
+                self._relay_stop.wait(timeout=backoff)
+
+    def poll_relay_once(self, *, wait_sec: float = 5.0) -> List[Dict[str, Any]]:
+        """One synchronous relay poll+execute+postback cycle (used by tests & tools)."""
+        code, _headers, raw_body = self._control.request(
+            "GET",
+            f"/api/services/relay/poll?wait_sec={int(max(1, wait_sec))}",
+            extra_headers=self.relay_request_headers(),
+        )
+        if code == 205:
+            self._send_register()
+            return []
+        if code != 200:
+            raise RuntimeError(f"Relay poll failed (HTTP {code})")
+        batch = json.loads(raw_body.decode("utf-8")).get("requests") or []
+        results: List[Dict[str, Any]] = []
+        for req in batch[:32]:
+            call_res = self.execute_relay_request(req)
+            results.append(
+                {
+                    "request_id": call_res.request_id,
+                    "status_code": call_res.status_code,
+                    "content_type": call_res.content_type,
+                    "headers": call_res.headers,
+                    "body_b64": base64.b64encode(call_res.body).decode("ascii"),
+                }
+            )
+        if results:
+            self._control.request(
+                "POST",
+                "/api/services/relay/result",
+                payload={"results": results},
+                extra_headers=self.relay_request_headers(),
+            )
+        return results
 
     def serve_forever(self, poll_interval: float = 1.0) -> None:
         """Block and serve direct P2P requests until interrupted."""
@@ -1312,6 +1591,11 @@ class ToolboxWorkerRuntime:
         if self._hb_thread is not None:
             self._hb_thread.join(timeout=3.0)
             self._hb_thread = None
+
+        self._relay_stop.set()
+        if self._relay_thread is not None:
+            self._relay_thread.join(timeout=3.0)
+            self._relay_thread = None
 
         with self._state_lock:
             was_registered = self._registered

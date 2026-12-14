@@ -5,6 +5,8 @@ import re
 import secrets
 import datetime
 import threading
+import uuid
+from typing import Dict, List, Optional
 
 # Database path — lives in data/ at the project root (override via TOOLBOX_DB_PATH)
 DB_PATH = os.environ.get(
@@ -176,6 +178,36 @@ def init_db():
     """)
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_worker_metrics_bucket ON worker_metrics_history(bucket_epoch)
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+            id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            system_prompt TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id)
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '',
+            error TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, created_at)
     """)
 
     now = datetime.datetime.now().isoformat()
@@ -538,3 +570,90 @@ def close_conn():
         _conn_local.conn.close()
         _conn_local.conn = None
         _conn_local.db_path = None
+
+
+# ============================================================
+# Chat Sessions & Messages (ChatGPT-like tool over relay RPC)
+# ============================================================
+
+def create_chat_session(session_id: str, user_id: int, title: str = "", model: str = "", system_prompt: str = "") -> Dict:
+    now = datetime.datetime.now().isoformat()
+    conn = _get_conn()
+    conn.execute(
+        """
+        INSERT INTO chat_sessions (id, user_id, title, model, system_prompt, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (session_id, int(user_id), title[:200], model[:128], system_prompt[:4000], now, now),
+    )
+    conn.commit()
+    return get_chat_session(session_id)
+
+
+def get_chat_session(session_id: str) -> Optional[Dict]:
+    conn = _get_conn()
+    row = conn.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_chat_sessions(user_id: int) -> List[Dict]:
+    conn = _get_conn()
+    rows = conn.execute(
+        """
+        SELECT s.id, s.title, s.model, s.created_at, s.updated_at,
+               (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+          FROM chat_sessions s
+         WHERE s.user_id = ?
+         ORDER BY s.updated_at DESC
+        """,
+        (int(user_id),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_chat_session(session_id: str, *, title: Optional[str] = None, model: Optional[str] = None) -> None:
+    sets = ["updated_at = ?"]
+    params: List = [datetime.datetime.now().isoformat()]
+    if title is not None:
+        sets.append("title = ?")
+        params.append(title[:200])
+    if model is not None:
+        sets.append("model = ?")
+        params.append(model[:128])
+    params.append(session_id)
+    conn = _get_conn()
+    conn.execute(f"UPDATE chat_sessions SET {', '.join(sets)} WHERE id = ?", params)
+    conn.commit()
+
+
+def delete_chat_session(session_id: str) -> bool:
+    conn = _get_conn()
+    conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
+    cur = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def add_chat_message(session_id: str, role: str, content: str, model: str = "", error: str = "") -> Dict:
+    msg_id = str(uuid.uuid4())
+    now = datetime.datetime.now().isoformat()
+    conn = _get_conn()
+    conn.execute(
+        """
+        INSERT INTO chat_messages (id, session_id, role, content, model, error, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (msg_id, session_id, role, content, model[:128], error[:512], now),
+    )
+    conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+    conn.commit()
+    return {"id": msg_id, "session_id": session_id, "role": role, "content": content, "model": model, "error": error, "created_at": now}
+
+
+def list_chat_messages(session_id: str) -> List[Dict]:
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+        (session_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]

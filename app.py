@@ -35,6 +35,8 @@ from service_discovery import (
     require_registered_worker,
     verify_request_worker,
 )
+from relay import RelayClient, create_relay_blueprint
+from chat import create_chat_blueprint
 from ssl_utils import ensure_self_signed_cert
 
 app = Flask(__name__)
@@ -159,6 +161,15 @@ def enforce_authentication():
 
     # Service REST APIs accept the shared default API key OR an active logged-in session
     if request.path.startswith("/api/"):
+        if g.is_api_authenticated or g.current_user is not None:
+            return None
+        return jsonify({
+            "error": "Unauthorized. Provide a valid API key via X-API-Key or Authorization: Bearer header."
+        }), 401
+
+    # Reverse-channel RPC relay endpoints accept API key, session, or registered
+    # worker identity (the relay blueprint enforces the details per route).
+    if request.path.startswith("/peer/v1/proxy/"):
         if g.is_api_authenticated or g.current_user is not None:
             return None
         return jsonify({
@@ -1000,6 +1011,42 @@ app.register_blueprint(
         validate_csrf=validate_csrf,
     )
 )
+
+# Reverse-channel RPC relay: lets NAT-bound backend workers receive RPC calls
+# (and callers reach them) through this public web server.
+app.register_blueprint(
+    create_relay_blueprint(
+        validate_csrf=validate_csrf,
+    )
+)
+
+# ChatGPT-like chat tool: LLM responses are relay RPC calls to llm-worker peers.
+app.register_blueprint(
+    create_chat_blueprint(
+        validate_csrf=validate_csrf,
+    )
+)
+
+
+def _init_relay_client() -> None:
+    """Attach a server-side relay RPC client (shared API key against this server)
+    so server-hosted tools (epub quizzes, chat) can call NAT-bound workers."""
+    server_url = (os.environ.get("TOOLBOX_SERVER_URL") or "").strip()
+    if not server_url:
+        # No explicit external URL configured: fall back to the loopback address
+        # of this very server (the relay endpoints are local routes).
+        port = os.environ.get("TOOLBOX_PORT", "443")
+        server_url = f"http://127.0.0.1:{port}"
+    try:
+        app.extensions["relay_client"] = RelayClient(
+            server_url=server_url.rstrip("/"),
+            api_key=job_db.get_api_key(),
+        )
+    except Exception:
+        app.extensions["relay_client"] = None
+
+
+_init_relay_client()
 
 
 if __name__ == "__main__":

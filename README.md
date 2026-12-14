@@ -11,6 +11,8 @@ A collection of useful web tools built with Python Flask, secured with **HTTPS t
 - **Text to Voice**: Submit English or Chinese text for asynchronous VibeVoice speech synthesis and download completed audio files.
 - **Machine Discovery (`/machines` & `/api/machines/*`)**: Cross-platform Linux & Windows machine status inventory reporting IPv4, IPv6, and serving status over persistent HTTPS Keep-Alive heartbeats (`60s` pulse, `>90s` unhealthy, `>180s` unresponsive).
 - **Worker & Service Discovery + Direct P2P Mesh (`/services` & `/api/services/*`)**: Mandatory registration & lease enforcement (`X-Worker-Id` + `X-Worker-Lease`) for all existing and future worker services, live health & statistical telemetry dashboard (with 5-minute rollup charts), and direct Worker-to-Worker Peer-to-Peer (P2P) RPC invocation via `clients/worker_sdk.py` without routing payloads through the central server.
+- **Reverse-Channel RPC Relay (`/peer/v1/proxy/*` & `/api/services/relay/*`)**: NAT-bound backend workers (outbound-only connections to the web server) can still receive RPC calls. Callers POST to `/peer/v1/proxy/worker/<worker_id>/<op>` or `/peer/v1/proxy/service/<service_type>/<op>`; the server queues the request and delivers it over the worker's long-poll (`GET /api/services/relay/poll`); the worker executes the operation and posts the result back (`POST /api/services/relay/result`). Powers the Chat tool and EPUB quiz generation against the LLM worker fleet.
+- **Chat (`/chat`)**: ChatGPT-like assistant. Conversations are persisted on the web server; each message is answered by relaying an OpenAI `proxy_chat` request to healthy `llm-worker` peers through the reverse-channel relay.
 
 ---
 
@@ -289,6 +291,12 @@ curl -k -L https://byang.japaneast.cloudapp.azure.com/api/tts/job/<job_id>/downl
 - **POST** `/api/admin/allowlist` — Add email (`{"email": "user@example.com"}`)
 - **DELETE** `/api/admin/allowlist` — Remove email (`{"email": "user@example.com"}`)
 
+### Chat APIs (`/chat` web UI & `/api/chat/*`)
+- **GET** `/api/chat/models` — Live model list across healthy `llm-worker` peers (`capabilities.models`).
+- **GET/POST** `/api/chat/sessions` — List or create chat sessions (`{"title", "model", "system_prompt"}`).
+- **GET/DELETE** `/api/chat/sessions/<id>` — Session detail with message history, or delete.
+- **POST** `/api/chat/sessions/<id>/messages` — `{"content", "model"?}`: stores the user message, relays an OpenAI chat-completions request to an `llm-worker` peer through the reverse-channel relay, and stores the assistant reply. Returns `503` when no healthy LLM worker is registered.
+
 ### Machine Discovery APIs & Cross-Platform Client Agent
 - **GET** `/api/machines` — List all registered machines with `machine_name`, `ipv4`, `ipv6`, `public_ip`, `serving_status`, `health_status` (`healthy`, `unhealthy`, `unresponsive`, `offline`), and `effective_status`. Supports `?status=`, `?health=`, and `?q=` filters.
 - **POST** `/api/machines/register` — Register or update full machine metadata and reset heartbeat timer.
@@ -314,6 +322,30 @@ sudo python3 clients/machine_agent.py --server https://byang.japaneast.cloudapp.
 - **POST** `/api/services/heartbeat` — Send `30s` live status & statistical telemetry pulse (`204 No Content` with refreshed `X-Peer-Token`, or `205 Reset Content` to trigger automatic re-registration).
 - **POST** `/api/services/deregister` & **DELETE** `/api/services/<worker_id>` — Gracefully mark a worker offline or delete a retired worker record.
 - **GET** `/api/services/worker_sdk.py` (or `/services/worker_sdk.py`) — Download the standalone zero-dependency Python 3.8+ SDK (`clients/worker_sdk.py`) for building workers that call peer workers directly (`runtime.call_peer("tts", "synthesize", ...)` / `runtime.call_peer_raw(...)`) with offline HMAC `X-Peer-Token` verification and automatic replica failover.
+
+### Reverse-Channel RPC Relay (NAT Traversal Through the Web Server)
+
+Backend machines behind NAT cannot be reached inbound, but their workers keep an **outbound-only** HTTPS connection to the web server for registration & heartbeats. The relay reuses that channel to deliver RPC calls in the reverse direction:
+
+```text
+Caller (anywhere)                     Web Server (Flask)                     Worker (behind NAT)
+POST /peer/v1/proxy/... ────────────► RelayRouter queues per worker    ◄─── GET /api/services/relay/poll (long-poll)
+                                       blocks caller on Future         ───► batch of relay requests delivered
+                                       ◄─── POST /api/services/relay/result ── worker executes op locally & posts result
+◄── relayed response ─────────────────┘
+```
+
+- **Caller routes** (shared API key, logged-in session, or registered worker headers):
+  - `POST /peer/v1/proxy/worker/<worker_id>/<operation>?timeout=<sec>` — relay to one specific worker.
+  - `POST /peer/v1/proxy/service/<service_type>/<operation>?timeout=<sec>` — relay to the best-ranked healthy peer of a service type (e.g. `llm-worker`).
+  - Request body is passed verbatim (base64-safe, up to 32 MiB); the worker's status code, content type, and body are returned as-is with `X-Relay-Worker-Id` / `X-Relay-Transport: relay` headers.
+- **Worker routes** (require `X-Worker-Id` + `X-Worker-Lease`):
+  - `GET /api/services/relay/poll?wait_sec=25` — long-poll for queued requests (base64 envelopes with `request_id`, `operation`, `body_b64`, `timeout_ms`, caller identity).
+  - `POST /api/services/relay/result` — `{"results": [{"request_id", "status_code", "content_type", "headers", "body_b64"}]}`.
+  - `GET /api/services/relay/stats` (admin) — live queue depth per worker.
+- **Deadline discipline**: requests carry a deadline; the router drops expired requests before delivery and a background sweeper resolves abandoned caller futures with `504 relay_timeout`. Workers advertise `capabilities.transport = ["p2p", "relay"]` when the relay loop is enabled (`enable_relay=True` in `ToolboxWorkerRuntime`, on by default for `clients/llm_worker.py`; `--no-relay` disables it).
+- **Server-side client**: `relay/client.py::RelayClient` (registered as `app.extensions["relay_client"]`) is used by server-hosted tools — the EPUB quiz service prefers it for LLM calls (`TOOLBOX_QUIZ_LLM_MODEL` / `TOOLBOX_LLM_MODEL` pin the model), and the Chat tool answers every message through it.
+- **Production notes**: `setup_nginx.sh` disables buffering and raises timeouts for `/api/services/relay/` and `/peer/v1/proxy/` (gunicorn `--timeout 900`). Each held long-poll occupies one gevent worker slot; keep worker counts modest or raise `--workers`.
 
 ### LLM Service Categories (`clients/llm_worker.py`)
 

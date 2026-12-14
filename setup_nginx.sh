@@ -151,7 +151,8 @@ ExecStart=${GUNICORN_PATH} \\
     --bind ${BIND} \\
     --access-logfile - \\
     --error-logfile - \\
-    --timeout 120 \\
+    --timeout 900 \\
+    --graceful-timeout 30 \\
     app:app
 
 Restart=on-failure
@@ -226,6 +227,22 @@ server {
     location /static {
         alias ${APP_DIR}/static;
         expires 30d;
+    }
+
+    # Reverse-channel RPC relay: workers long-poll for work and callers block on
+    # relayed LLM/RPC calls, so allow long-lived upstream responses.
+    location ~ ^/(api/services/relay/|peer/v1/proxy/) {
+        proxy_pass http://unix:${SOCKET_PATH};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 900s;
+        proxy_send_timeout 900s;
     }
 
     # Internal audio files - served by Nginx after Flask authentication check

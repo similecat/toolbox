@@ -1,0 +1,164 @@
+"""Server-side relay RPC client.
+
+Used by server-hosted tools (epub quiz service, chat tool) to invoke operations
+on NAT-bound workers through the web server's relay endpoints
+(/peer/v1/proxy/worker|service/...) with the shared service API key.
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional
+
+from service_discovery import get_service_store
+from service_discovery.store import ROUTABLE_PEER_STATUSES
+
+
+class RelayClientError(RuntimeError):
+    """Raised when a relay RPC call fails."""
+
+    def __init__(self, message: str, *, status_code: int = 502, code: str = "relay_error") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+
+
+def _candidate_workers(service_type: str, capability: Optional[str], model: Optional[str]) -> List[str]:
+    from flask import current_app
+
+    with current_app.app_context():
+        store = get_service_store()
+        result = store.discover_service_peers(
+            service_type,
+            capability=capability,
+            model=model,
+        )
+        workers: List[str] = []
+        for peer in result.get("peers", []):
+            if peer.get("health_status") != "healthy":
+                continue
+            if peer.get("worker_status") not in ROUTABLE_PEER_STATUSES:
+                continue
+            workers.append(str(peer["worker_id"]))
+        return workers
+
+
+class RelayClient:
+    """Calls peer operations through the local web server's relay proxy routes."""
+
+    def __init__(
+        self,
+        *,
+        server_url: str,
+        api_key: str,
+        verify_ssl: bool = False,
+        ca_cert: Optional[str] = None,
+        timeout: float = 120.0,
+    ) -> None:
+        import ssl
+
+        parsed = urllib.parse.urlparse(server_url.rstrip("/"))
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid server URL: {server_url!r}")
+        self.base_url = server_url.rstrip("/")
+        self.api_key = api_key.strip()
+        self.timeout = max(1.0, float(timeout))
+        self._ssl_context = None
+        if parsed.scheme == "https":
+            if verify_ssl or ca_cert:
+                self._ssl_context = ssl.create_default_context(cafile=ca_cert)
+            else:
+                self._ssl_context = ssl._create_unverified_context()
+
+    def _post(self, subpath: str, body: bytes, *, timeout: float) -> Dict[str, Any]:
+        url = f"{self.base_url}{subpath}"
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-API-Key": self.api_key,
+            "User-Agent": "ToolboxRelayClient/1.0",
+        }
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as http_err:
+            err_body = http_err.read().decode("utf-8", errors="replace")[:400]
+            try:
+                parsed_err = json.loads(err_body)
+                err_msg = str(parsed_err.get("error") or err_body)
+                code = str(parsed_err.get("code") or "relay_error")
+            except Exception:
+                err_msg = err_body
+                code = "relay_error"
+            raise RelayClientError(
+                f"Relay HTTP {http_err.code}: {err_msg}",
+                status_code=http_err.code,
+                code=code,
+            ) from http_err
+        except Exception as exc:
+            raise RelayClientError(
+                f"Relay network failure ({url}): {type(exc).__name__}: {exc}"
+            ) from exc
+
+    def relay_call(
+        self,
+        service_type: str,
+        operation: str,
+        body: Dict[str, Any],
+        *,
+        capability: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        """Route an operation to a healthy worker of `service_type` through the relay.
+
+        Raises RelayClientError when no healthy worker exists or the relay call fails.
+        """
+        stype = str(service_type or "").strip().lower()
+        op = str(operation or "").strip()
+        if not stype or not op:
+            raise RelayClientError("service_type and operation are required", status_code=400)
+
+        workers = _candidate_workers(stype, capability, model)
+        if not workers:
+            raise RelayClientError(
+                f"No healthy registered worker available for service '{stype}'",
+                status_code=503,
+                code="relay_no_peers",
+            )
+
+        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        timeout_sec = max(1.0, float(timeout or self.timeout))
+        qs = urllib.parse.urlencode({"timeout": int(timeout_sec)})
+        last_error: Optional[RelayClientError] = None
+        for wid in workers[:4]:
+            subpath = f"/peer/v1/proxy/worker/{urllib.parse.quote(wid)}/{urllib.parse.quote(op)}?{qs}"
+            try:
+                return self._post(subpath, payload, timeout=timeout_sec + 15.0)
+            except RelayClientError as err:
+                last_error = err
+                if 400 <= err.status_code < 500 and err.status_code not in (408, 429):
+                    raise
+        raise last_error or RelayClientError(
+            f"All relay targets failed for service '{stype}'", status_code=503
+        )
+
+    def relay_chat(
+        self,
+        service_type: str,
+        chat_body: Dict[str, Any],
+        *,
+        capability: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Convenience: relay an OpenAI chat-completions request to `proxy_chat`."""
+        return self.relay_call(
+            service_type,
+            "proxy_chat",
+            chat_body,
+            capability=capability,
+            timeout=timeout,
+        )
