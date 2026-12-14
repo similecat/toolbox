@@ -328,6 +328,7 @@ class RelayIntegrationTest(unittest.TestCase):
             def __init__(self, app, api_key: str):
                 self._client = WerkzeugClient(app, WerkzeugResponse)
                 self._key = api_key
+                self.timeout = 10.0
 
             def request(self, method, subpath, payload=None, extra_headers=None):
                 path, _, query = subpath.partition("?")

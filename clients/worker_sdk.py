@@ -698,6 +698,9 @@ class ToolboxWorkerRuntime:
         self.advertise_host = advertise_host
         self.extra_endpoints = list(extra_endpoints or [])
         self.enable_relay = bool(enable_relay)
+        # The control-plane HTTP client has a 10s socket timeout; the relay
+        # long-poll blocks up to relay_wait_sec server-side, so its read
+        # timeout is derived from the wait (see _relay_loop).
         self.relay_wait_sec = max(1.0, min(60.0, float(relay_wait_sec)))
         self.verify_ssl = verify_ssl
         self.ca_cert = ca_cert
@@ -1470,11 +1473,19 @@ class ToolboxWorkerRuntime:
         consecutive_errors = 0
         while not self._relay_stop.is_set():
             try:
-                code, _headers, raw_body = self._control.request(
-                    "GET",
-                    f"/api/services/relay/poll?wait_sec={int(self.relay_wait_sec)}",
-                    extra_headers=self.relay_request_headers(),
-                )
+                # The control-plane client shares one keep-alive connection with
+                # a 10s socket timeout; the poll long-poll blocks server-side for
+                # relay_wait_sec, so widen the read timeout for this request only.
+                saved_timeout = self._control.timeout
+                self._control.timeout = max(saved_timeout, self.relay_wait_sec + 10.0)
+                try:
+                    code, _headers, raw_body = self._control.request(
+                        "GET",
+                        f"/api/services/relay/poll?wait_sec={int(self.relay_wait_sec)}",
+                        extra_headers=self.relay_request_headers(),
+                    )
+                finally:
+                    self._control.timeout = saved_timeout
                 if code == 205:
                     # Lease invalidated -> re-register, then keep polling.
                     self._send_register()
@@ -1535,11 +1546,16 @@ class ToolboxWorkerRuntime:
 
     def poll_relay_once(self, *, wait_sec: float = 5.0) -> List[Dict[str, Any]]:
         """One synchronous relay poll+execute+postback cycle (used by tests & tools)."""
-        code, _headers, raw_body = self._control.request(
-            "GET",
-            f"/api/services/relay/poll?wait_sec={int(max(1, wait_sec))}",
-            extra_headers=self.relay_request_headers(),
-        )
+        saved_timeout = self._control.timeout
+        self._control.timeout = max(saved_timeout, max(1, wait_sec) + 10.0)
+        try:
+            code, _headers, raw_body = self._control.request(
+                "GET",
+                f"/api/services/relay/poll?wait_sec={int(max(1, wait_sec))}",
+                extra_headers=self.relay_request_headers(),
+            )
+        finally:
+            self._control.timeout = saved_timeout
         if code == 205:
             self._send_register()
             return []
