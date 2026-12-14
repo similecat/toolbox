@@ -19,6 +19,9 @@ DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB per relay request body
 DEFAULT_POLL_WAIT_SEC = 25.0
 DEFAULT_MAX_TIMEOUT_SEC = 900.0
 DEFAULT_SWEEP_INTERVAL_SEC = 5.0
+# Long generations (large max_tokens, slow backends) can legitimately exceed
+# the chat default; callers may raise the per-call ceiling up to this bound.
+MAX_RELAY_TIMEOUT_SEC = 900.0
 GATEWAY_TIMEOUT_BODY = b'{"error":"Relay request timed out waiting for the worker to respond","code":"relay_timeout"}'
 
 
@@ -162,7 +165,12 @@ class RelayRouter:
         return req
 
     def await_response(self, req: RelayRequest, *, timeout: float = 0.0) -> RelayResponse:
-        """Block the calling thread until the worker result arrives (or the deadline passes)."""
+        """Block the calling thread until the worker result arrives (or the deadline passes).
+
+        `timeout <= 0` waits until the request deadline plus a 5s postback
+        margin; a positive `timeout` overrides the wait budget (callers with
+        their own deadline accounting should pass timeout_sec + margin).
+        """
         remaining = req.deadline - self._clock() if timeout <= 0.0 else timeout
         try:
             return req.future.result(timeout=max(0.05, remaining + 5.0))

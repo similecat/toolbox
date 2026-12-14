@@ -23,6 +23,7 @@ from .relay_router import (
     DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_QUEUED_PER_WORKER,
     DEFAULT_POLL_WAIT_SEC,
+    MAX_RELAY_TIMEOUT_SEC,
     RelayError,
     RelayRouter,
 )
@@ -273,7 +274,11 @@ def create_relay_blueprint(
                         caller_worker_id=caller_worker_id,
                         caller_service_type=caller_service_type,
                     )
-                    resp = router.await_response(req)
+                    # Bound the wait by the request deadline (plus a small
+                    # postback margin) instead of a fixed 5s slack, so long
+                    # generations are not cut short while the caller still has
+                    # budget left.
+                    resp = router.await_response(req, timeout=timeout_sec + 10.0)
                 except RelayError as err:
                     if err.status_code in (400, 413):
                         raise
@@ -308,7 +313,7 @@ def create_relay_blueprint(
         if raw is None:
             return 120.0
         try:
-            return max(1.0, min(router.max_timeout_sec, float(raw)))
+            return max(1.0, min(MAX_RELAY_TIMEOUT_SEC, float(raw)))
         except ValueError:
             return 120.0
 

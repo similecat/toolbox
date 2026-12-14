@@ -114,12 +114,19 @@ def create_chat_blueprint(*, validate_csrf: Callable[[], bool]) -> Blueprint:
         model: str,
         messages: List[Dict[str, str]],
         *,
-        timeout_sec: float = 180.0,
+        timeout_sec: float = 300.0,
     ) -> Dict[str, Any]:
         client = _get_relay_client()
         if client is None:
             raise _ChatApiError(503, "Relay RPC client is not available on this server")
-        body: Dict[str, Any] = {"model": model, "messages": messages, "stream": False}
+        # Long generations (large max_tokens / slow backends) need a generous
+        # ceiling; the relay router clamps to its own 900s maximum.
+        body: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "timeout": int(timeout_sec),
+        }
         payload = client.relay_chat(
             LLM_WORKER_SERVICE_TYPE,
             body,
