@@ -1491,6 +1491,15 @@ class ToolboxWorkerRuntime:
                     self._send_register()
                     consecutive_errors = 0
                     continue
+                if code == 428:
+                    # Lease expired or worker dropped from the registry ->
+                    # re-register (full payload with fresh lease) and retry.
+                    try:
+                        self._send_register()
+                        consecutive_errors = 0
+                    except Exception:
+                        pass
+                    continue
                 if code != 200:
                     raise RuntimeError(f"Relay poll failed (HTTP {code})")
 
@@ -1556,7 +1565,7 @@ class ToolboxWorkerRuntime:
             )
         finally:
             self._control.timeout = saved_timeout
-        if code == 205:
+        if code == 205 or code == 428:
             self._send_register()
             return []
         if code != 200:
