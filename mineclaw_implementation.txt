@@ -1,0 +1,364 @@
+# Mineclaw Detailed Implementation Plan (`mineclaw_implementation.txt`)
+
+This document breaks down the architecture in `mineclaw.txt` into sequential, verifiable work items. Every item specifies its **Definition**, **Target**, **Positive Test Scenarios**, and **Negative Test Scenarios**, followed by the final **Deploy, Validate & Fix Loop**.
+
+---
+
+## WI-01: Go Module Bootstrap, CLI Entrypoint & SQLite WAL Store
+
+- **Definition**:
+  - Initialize `mineclaw/go.mod` (Go 1.22+) with minimal dependencies (`modernc.org/sqlite`, `gopkg.in/yaml.v3`, `github.com/robfig/cron/v3`, `github.com/pdfcpu/pdfcpu`).
+  - Create `mineclaw/configs/mineclaw.example.yaml` and `mineclaw/cmd/mineclaw/main.go` (CLI flags `--config`, `--server`, `--api-key`, `--data-dir`, structured logging, graceful `SIGINT`/`SIGTERM` shutdown).
+  - Implement `mineclaw/internal/store/db.go` and `mineclaw/internal/store/migrations.sql` initializing SQLite in WAL mode (`PRAGMA journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`) with versioned migrations for tables: `sessions`, `messages`, `session_summaries`, `memories`, `memories_fts`, `skills`, `scheduled_jobs`, `job_runs`, `reports`, `notification_logs`, `configs`, `artifacts`.
+- **Target**:
+  - `go build ./cmd/mineclaw` succeeds cleanly on Windows and Linux.
+  - Starting `mineclaw` initializes a clean SQLite database with all tables and indexes, and exits cleanly on `SIGINT`/`SIGTERM` without corrupting WAL state.
+- **Positive Test Scenarios**:
+  1. Fresh startup creates `data/mineclaw.db`, applies all migrations once, and records schema version.
+  2. Restarting against an existing DB is idempotent (no duplicate tables/errors).
+  3. Concurrent goroutines reading/writing `sessions` and `configs` succeed without `SQLITE_BUSY` failures.
+- **Negative Test Scenarios**:
+  1. Invalid/malformed YAML in `--config` causes immediate non-zero exit with a clear line/field error.
+  2. Unwritable `--data-dir` path returns an explicit permission error on startup rather than panicking.
+  3. Missing required bootstrap parameters (`server_url`, `api_key`) fails fast with usage instructions.
+
+---
+
+## WI-02: Go Service Mesh SDK (Discovery, Heartbeat, Relay Poller & Optional P2P Server)
+
+- **Definition**:
+  - Register `"mineclaw"` in `KNOWN_SERVICE_CATALOG` inside `service_discovery/store.py` (`display_name: "Mineclaw Agent"`).
+  - Implement `mineclaw/internal/mesh/`:
+    - `endpoints.go`: Local IPv4, global/ULA IPv6, loopback, and optional public IP discovery matching `clients/worker_sdk.py`.
+    - `peer_auth.go`: Offline HMAC-SHA256 verification of `v1~<exp>~<worker_id>~<service_type>~<sig>` (`X-Peer-Token`).
+    - `runtime.go`: `POST /api/services/register`, 30s `POST /api/services/heartbeat` (handling `205 Reset Content` by re-registering), `X-Worker-Id` / `X-Worker-Lease` headers, and `POST /api/services/deregister` on shutdown.
+    - `relay_poller.go`: Concurrent long-poll loop against `GET /api/services/relay/poll?wait_sec=25`, decoding base64 request bodies, dispatching to registered operation handlers, and posting responses to `POST /api/services/relay/result`.
+    - `p2p_server.go`: Optional HTTP/HTTPS listener serving `/peer/v1/health`, `/peer/v1/manifest`, and `/peer/v1/invoke/<op>`.
+- **Target**:
+  - Running `mineclaw` appears as `healthy` under `GET /api/services?service_type=mineclaw` and reliably executes relay RPC calls submitted via `POST /peer/v1/proxy/service/mineclaw/<op>`.
+- **Positive Test Scenarios**:
+  1. Worker registers, receives `worker_lease_token` and `peer_auth_token`, and maintains `healthy` status across multiple heartbeat cycles.
+  2. Relay RPC call to `status` returns `200 OK` JSON through `relay_poller.go` with accurate latency and headers.
+  3. Direct P2P request to `/peer/v1/invoke/status` with valid `X-Peer-Token` succeeds.
+  4. On `SIGINT`, worker sends deregister and stops polling cleanly within 3s.
+- **Negative Test Scenarios**:
+  1. Server returns `205 Reset Content` on heartbeat → worker automatically re-registers and resumes relay polling.
+  2. Temporary Toolbox web server outage (connection refused / 502) → poller backs off exponentially and recovers automatically once server returns.
+  3. Relay request targets an unknown operation → returns `404` JSON via `/api/services/relay/result` without crashing the poller.
+  4. P2P request with expired/tampered `X-Peer-Token` and invalid `X-API-Key` is rejected with `401 Unauthorized`.
+
+---
+
+## WI-03: P2P-First (IPv4/IPv6/Direct/Worker) + Relay-Fallback LLM Transport Client
+
+- **Definition**:
+  - Implement `mineclaw/internal/llm/`:
+    - `discovery.go`: Polls `GET /api/services/discover/llm-inference` and `GET /api/services/discover/llm-worker` with 60s cache + `ETag` (`If-None-Match`) + force-refresh on failure.
+    - `transport.go`: Ranks candidate endpoints per peer:
+      - Same `machine_id`: `loopback` → `lan_ipv4` → `ipv6` → `hostname` → `public`.
+      - Remote `machine_id`: `lan_ipv4` → `ipv6` → `hostname` → `public` (skip `loopback`).
+      - Tries `llm-inference` direct OpenAI `/v1/chat/completions` (using `capabilities.backend_api_key`) and `llm-worker` P2P `/peer/v1/invoke/proxy_chat` (using `X-Peer-Token` / `X-API-Key`) using explicit `tcp4`/`tcp6` dialers, proper IPv6 bracket formatting (`[addr]:port`), short connect timeout (`2s`), generous read timeout (`300s+`), and per-endpoint circuit breaker (30s cooldown).
+      - Falls back to Toolbox Relay (`POST /peer/v1/proxy/worker/<wid>/proxy_chat` or `/peer/v1/proxy/service/llm-worker/proxy_chat`) when all P2P endpoints fail.
+    - `client.go` & `types.go`: OpenAI chat completions, tool calling (`tools`, `tool_calls`), multimodal vision (`image_url`), and `ListModels()`.
+- **Target**:
+  - Mineclaw routes LLM calls over direct IPv4/IPv6 P2P whenever reachable and seamlessly falls back to Relay Router when peers are behind NAT, recording transport telemetry (`p2p_ipv4`, `p2p_ipv6`, `relay`).
+- **Positive Test Scenarios**:
+  1. Mock `llm-inference` reachable on `lan_ipv4` → request completes directly via IPv4 P2P; relay endpoint receives 0 calls.
+  2. IPv4 endpoint unreachable, IPv6 `[::1]` / global IPv6 endpoint reachable → fails fast on IPv4 (~2s), succeeds on IPv6 P2P, caches winning endpoint for next call.
+  3. All P2P endpoints unreachable (NAT simulation) → automatically falls back to `/peer/v1/proxy/worker/<wid>/proxy_chat` and returns valid completion.
+  4. `ListModels()` aggregates deduplicated models across all healthy `llm-inference` and `llm-worker` peers.
+- **Negative Test Scenarios**:
+  1. LLM worker returns `400 Bad Request` (invalid model/payload) → error is surfaced immediately without retrying other endpoints or falling back to relay.
+  2. No healthy LLM workers registered → returns structured `ErrNoLLMPeers` (`503`) cleanly.
+  3. Slow/hung P2P TCP SYN drop → dial timeout triggers within 2s and advances to next endpoint instead of hanging for 300s.
+  4. Malformed non-JSON response from backend → returns descriptive decode error and trips circuit breaker on `5xx`.
+
+---
+
+## WI-04: Layered Configuration System & Chat-Driven Config Tools
+
+- **Definition**:
+  - Implement `mineclaw/internal/config/`:
+    - `manager.go`: Merges bootstrap YAML defaults + SQLite `configs` table (`global` and per-`user_id` scopes). Encrypts secret keys (`smtp.password`, `search.api_key`, skill secrets) at rest using AES-256-GCM. Validates typed schemas (timezone IANA name, email format, port range, channel names).
+    - `tools.go`: Exposes agent tools `config_get`, `config_set`, `config_list`, `config_reset`. Secret values are always masked (`****`) on read/list.
+- **Target**:
+  - Users can inspect and modify their timezone, email, default model, SMTP credentials, search provider, and notification preferences through natural-language chat or the Settings UI.
+- **Positive Test Scenarios**:
+  1. `config_set("user.timezone", "Asia/Shanghai")` persists per-user and overrides global default.
+  2. `config_set("smtp.password", "s3cr3t")` stores encrypted ciphertext in SQLite, decrypts internally for SMTP client, and returns `"****"` on `config_get` / `config_list`.
+  3. `config_reset("llm.default_model")` removes user override and reverts to global default.
+- **Negative Test Scenarios**:
+  1. Setting an invalid timezone (`"Mars/Olympus"`) or invalid email (`"not-an-email"`) is rejected with a validation error.
+  2. User A cannot read or overwrite User B's config keys or global admin-only keys.
+  3. Corrupt ciphertext or mismatched encryption key returns a clear decryption error without crashing the server.
+
+---
+
+## WI-05: User Memory System (SQLite FTS5 + Rolling Summaries)
+
+- **Definition**:
+  - Implement `mineclaw/internal/memory/`:
+    - `store.go`: CRUD + FTS5 BM25 search scoped by `user_id`, supporting categories (`profile`, `fact`, `project`, `episodic`), tags, importance score, and `pinned` flag.
+    - `extractor.go`: Compresses older conversation turns into `session_summaries` when message count/tokens exceed threshold.
+    - `tools.go`: Exposes `memory_save`, `memory_search`, `memory_list`, `memory_delete`, `memory_pin`.
+- **Target**:
+  - Mineclaw recalls pinned preferences and relevant historical facts across sessions automatically when assembling prompts.
+- **Positive Test Scenarios**:
+  1. Saving a memory ("I prefer concise bullet-point reports") and querying in a new session retrieves it via FTS5 or pinned injection.
+  2. Updating an existing memory key deduplicates/updates rather than creating duplicates.
+  3. Long session (>40 messages) triggers rolling summary generation while preserving recent turns verbatim.
+- **Negative Test Scenarios**:
+  1. User A searching memories never sees User B's records (strict `user_id` isolation).
+  2. Empty content or oversized memory (>16 KB) is rejected with `400` validation error.
+  3. FTS5 query containing special syntax characters (`"`, `*`, `NEAR/`, unbalanced parens) is safely sanitized and does not cause SQLite syntax errors.
+
+---
+
+## WI-06: Skill System Core (Manifest, Lifecycle & Sandboxed Runner)
+
+- **Definition**:
+  - Implement `mineclaw/internal/skills/`:
+    - `manifest.go`: Parse & validate `skill.yaml` (`name`, `version`, `runtime`, `entrypoint`, `permissions`, `config_schema`, `tools`) + optional `SKILL.md`.
+    - `manager.go`: `Install` (from local path, Git URL, or `.zip`/`.tar.gz`), `Uninstall`, `Update` (atomic swap with rollback on failure), `Enable`/`Disable`, `List`, `Inspect`.
+    - `runner.go`: Executes builtin Go tools or external subprocess/HTTP skills with `context.WithTimeout`, per-user workspace `CWD`, sanitized env vars, and JSON stdin/stdout protocol.
+    - Expose chat tools: `skill_list`, `skill_install`, `skill_uninstall`, `skill_update`.
+- **Target**:
+  - Skills can be installed, updated, toggled, and uninstalled dynamically at runtime without restarting Mineclaw, and their tools immediately appear/disappear from the agent's tool registry.
+- **Positive Test Scenarios**:
+  1. Install a valid sample external skill from a local directory/archive → manifest validated, tools registered, tool invocation returns structured JSON.
+  2. Update installed skill to v1.1 → new version active and reflected in `skill_list`.
+  3. Uninstall skill → directory removed, DB entry deleted, tools no longer callable.
+  4. Disable skill → tools hidden from agent while files remain installed.
+- **Negative Test Scenarios**:
+  1. Install skill with missing `skill.yaml`, invalid JSON schema, or colliding tool name → rejected cleanly with no partial files left behind.
+  2. Subprocess skill exceeds `timeout_sec` → process killed cleanly, timeout error returned to agent.
+  3. Subprocess skill attempts path traversal (`../../etc/passwd` or outside user workspace) → blocked by workspace path guard.
+  4. Update fails validation → automatic rollback restores previous working version.
+
+---
+
+## WI-07: Built-in Skills — Web Search/Fetch, Vision & Workspace Files
+
+- **Definition**:
+  - Implement in `mineclaw/internal/skills/builtins/`:
+    - `websearch.go`: `web_search(query, max_results)` supporting configurable providers (DuckDuckGo HTML/API default, SearXNG, Tavily, Brave) and `web_fetch(url, max_chars)` with HTML-to-text extraction, redirect limit, and SSRF protection (blocks loopback/RFC1918/link-local targets).
+    - `vision.go`: `image_analyze(artifact_id, prompt)` loads uploaded image, encodes as base64 `image_url`, and queries a vision-capable LLM peer (`llm.vision_model` or auto-detected vision model).
+    - `files.go`: `file_read`, `file_write`, `file_list` restricted to `<data_dir>/workspace/<user_id>/`.
+- **Target**:
+  - Agent can search the web, read pages, inspect uploaded images (e.g., lottery tickets), and save/read workspace files safely.
+- **Positive Test Scenarios**:
+  1. `web_search` returns structured `[{title, url, snippet}]` results.
+  2. `web_fetch` extracts readable text from an HTML page and truncates cleanly to `max_chars`.
+  3. `image_analyze` sends base64 PNG/JPEG to mock vision LLM and returns extracted structured text (lottery numbers + date).
+- **Negative Test Scenarios**:
+  1. `web_fetch("http://127.0.0.1:8080/admin")` or `http://169.254.169.254/...` is blocked by SSRF filter.
+  2. `image_analyze` given a non-image MIME type (e.g., `.exe` or corrupt bytes) or oversized file (>20 MiB) returns a clear validation error.
+  3. `file_read("../other_user/secret.txt")` is rejected by path canonicalization check.
+
+---
+
+## WI-08: Built-in Skills — PDF Tools (A3→A4 Split), Stock Analysis & Novel Writer
+
+- **Definition**:
+  - Implement in `mineclaw/internal/skills/builtins/`:
+    - `pdf.go`: `pdf_inspect(artifact_id)` and `pdf_split_a3_to_a4(artifact_id, order)` using `pdfcpu` to inspect each page's MediaBox/CropBox, split landscape A3 (~1190×842 pt) vertically into Left+Right A4 pages (or portrait A3 horizontally into Top+Bottom A4 pages), write output PDF, and register it as a downloadable artifact.
+    - `stock.go`: `stock_analyze(symbol, interval)` fetches market quote & recent OHLCV candles (Yahoo Finance / Alpha Vantage configurable), computes SMA20/SMA50, RSI(14), MACD, and derives a deterministic signal (`BUY` / `HOLD` / `SELL`) + metrics JSON.
+    - `novel.go`: Checkpointed helpers for multi-chapter novel generation (`novel_outline`, `novel_write_chapter`, `novel_compile_markdown`) storing chapters in workspace and compiling a final downloadable `.md`/`.txt` artifact.
+- **Target**:
+  - All three domain workflows (A3→A4 PDF splitting, NVDA technical signal analysis, multi-chapter novel assembly) work reliably out of the box.
+- **Positive Test Scenarios**:
+  1. A 2-page landscape A3 PDF splits into a 4-page A4 PDF where every page has A4 dimensions (~595×842 pt) and passes `pdfcpu validate`.
+  2. Portrait A3 PDF splits horizontally into Top/Bottom A4 pages; `order="rtl"` reverses half-page order.
+  3. `stock_analyze("NVDA", "1h")` with mocked OHLCV fixtures returns exact RSI/MACD values and deterministic `BUY`/`SELL`/`HOLD` signal.
+  4. `novel_compile_markdown` assembles 10 chapter files in order into a single artifact with table of contents.
+- **Negative Test Scenarios**:
+  1. `pdf_split_a3_to_a4` given a corrupted, encrypted (password-locked), or non-PDF file returns an actionable error message.
+  2. `stock_analyze` given an unknown ticker (`"INVALID_TICKER_999"`) or upstream 429/503 returns a structured retryable error.
+  3. `novel_compile_markdown` with missing chapter index reports which chapter is missing instead of silently producing a truncated book.
+
+---
+
+## WI-09: Scheduler System (Long-Running, One-Shot Future & Repeat Jobs)
+
+- **Definition**:
+  - Implement `mineclaw/internal/scheduler/`:
+    - `scheduler.go`: Persistent SQLite-backed scheduler with 1s tick loop, `robfig/cron/v3` timezone-aware cron parser, interval support, one-shot `once` triggers, and bounded worker pool for `long_running` checkpointed jobs.
+    - `executor.go`: Executes job payload (agent prompt or skill pipeline), persists `job_runs`, updates `state_json` (enabling `on_change` signal diffing), handles retry-with-backoff (e.g., lottery result not yet published), and resumes interrupted `long_running` jobs on startup.
+    - `tools.go`: Exposes `schedule_create`, `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `job_status`.
+- **Target**:
+  - All three job types (`long_running`, `once`, `repeat`) persist across restarts, respect user timezones, support pause/resume/cancel, and support `on_change` conditional notifications.
+- **Positive Test Scenarios**:
+  1. `once` job scheduled 2 seconds in the future fires once, marks completed, and creates a `job_runs` record.
+  2. `repeat` cron job computes accurate `next_run_at` in `Asia/Shanghai` and `America/New_York` (including DST).
+  3. `on_change` job with unchanged signal (`HOLD` → `HOLD`) suppresses notification; when signal flips (`HOLD` → `BUY`), triggers notification and updates `state_json`.
+  4. `long_running` job checkpoints after chapter 3, process restarts, and scheduler resumes from chapter 4 without duplicating chapters 1–3.
+  5. Future job returning `retry_after` reschedules up to `max_retries`.
+- **Negative Test Scenarios**:
+  1. Invalid cron expression or past timestamp for `once` job is rejected at creation time.
+  2. Cancelling a running job cancels its `context.Context` promptly and marks status `cancelled`.
+  3. Job hitting `max_retries` transitions to `failed` and dispatches an `on_error` notification instead of looping forever.
+
+---
+
+## WI-10: Report Generation & Storage System
+
+- **Definition**:
+  - Implement `mineclaw/internal/reports/`:
+    - `generator.go`: Renders Markdown reports into clean, sanitized HTML (email-compatible inline CSS) and stores optional `structured_json` for diffing.
+    - `store.go`: Persists reports in SQLite `reports` table linked to `user_id`, `job_id`, `session_id`, and optional `artifact_id`; supports listing, filtering, and fetching previous report for diff comparison.
+- **Target**:
+  - Ad-hoc user asks and scheduled job runs produce readable, persisted reports viewable in the Web UI and embeddable in HTML emails.
+- **Positive Test Scenarios**:
+  1. Generating a report produces valid Markdown and sanitized HTML stored under the owning `user_id`.
+  2. `GetLatestByJob(job_id)` returns the prior report's `structured_json` for change detection.
+  3. HTML rendering escapes unsafe `<script>` / event-handler tags while preserving headings, tables, links, and lists.
+- **Negative Test Scenarios**:
+  1. User A attempting to fetch User B's `report_id` receives `403 Forbidden`.
+  2. Requesting a nonexistent `report_id` returns `404 Not Found`.
+
+---
+
+## WI-11: Notification System (Web Push + SMTP Email)
+
+- **Definition**:
+  - Implement `mineclaw/internal/notify/`:
+    - `router.go`: Routes notifications across enabled channels (`web`, `email`), enforces user quiet hours (unless marked `urgent`, e.g., buy/sell signal flip), deduplicates identical alerts, and retries failed deliveries with exponential backoff.
+    - `webpush.go`: Posts notifications to Toolbox `POST /api/mineclaw/worker/notify` using worker lease headers.
+    - `email.go`: Sends RFC-5322 multipart `text/plain` + `text/html` MIME emails with optional file attachments over SMTP (STARTTLS port 587 and implicit TLS port 465).
+- **Target**:
+  - Scheduled reports, signal changes, lottery results, and completed long-running jobs reliably notify the user via both Web UI inbox and Email.
+- **Positive Test Scenarios**:
+  1. `Notify(channels=["web", "email"])` delivers to mock Toolbox callback and mock SMTP server with HTML body + PDF attachment, logging `sent` in `notification_logs`.
+  2. Non-urgent notification during configured quiet hours is deferred until quiet hours end; urgent notification delivers immediately.
+- **Negative Test Scenarios**:
+  1. Invalid SMTP credentials / unreachable SMTP host logs failure, retries with backoff, and still succeeds on the `web` channel (channel isolation).
+  2. Missing `user.email` or unconfigured SMTP when email is requested returns a clear actionable error prompting user to configure via chat.
+  3. Email header injection (`\r\n` in subject or recipient) is stripped/rejected.
+
+---
+
+## WI-12: Agent Orchestrator Core, Artifact Client & Relay Operation Handlers
+
+- **Definition**:
+  - Implement `mineclaw/internal/artifacts/store.go` to download user-uploaded artifacts from Toolbox (`GET /api/mineclaw/worker/artifacts/<id>`) and upload generated artifacts (`POST /api/mineclaw/worker/artifacts`).
+  - Implement `mineclaw/internal/agent/`:
+    - `registry.go`: Unified tool registry combining core tools (config, memory, skills, scheduler, reports, notify) + active skill tools.
+    - `engine.go`: ReAct tool-calling loop with max-iteration cap (e.g., 12 turns), dynamic system prompt assembly (current time in user TZ + pinned/relevant memories + enabled skill `SKILL.md` + attachment metadata), and automatic handoff to `long_running` job when requested or appropriate.
+    - `handlers.go`: Wires all Relay RPC operations (`chat_send`, `sessions_*`, `models_list`, `memory_*`, `skills_*`, `jobs_*`, `reports_*`, `config_*`, `status`).
+- **Target**:
+  - Full conversational agent loop operates end-to-end over Relay RPC, invoking tools, handling file attachments, returning tool traces, and persisting sessions/messages.
+- **Positive Test Scenarios**:
+  1. Multi-step tool call (e.g., `web_search` → `reports.Generate` → final reply) completes within loop and returns final answer + tool trace.
+  2. Chat with attached PDF invokes `pdf_split_a3_to_a4` and returns downloadable output `artifact_id` in response.
+  3. Conversation history persists across turns in the same `session_id`.
+- **Negative Test Scenarios**:
+  1. Model enters infinite tool-call loop → capped at `max_iterations` and returns a graceful partial summary instead of hanging.
+  2. Tool returns an error → error is passed back as a tool-result message so the LLM can recover or explain it clearly to the user.
+  3. Request missing `user_id` or with empty message content (and no attachments) returns `400 Bad Request`.
+
+---
+
+## WI-13: Python Web Server Blueprint, DB Tables & Artifact Bridge
+
+- **Definition**:
+  - Update `db.py`: Add `mineclaw_notifications(id, user_id, session_id, title, body, report_id, artifact_ids_json, is_read, created_at)` and `mineclaw_artifacts(id, user_id, filename, mime_type, size_bytes, disk_path, source, created_at)` with helper CRUD functions.
+  - Create `mineclaw_web/artifacts.py` and `mineclaw_web/blueprint.py`:
+    - User routes (session + CSRF protected):
+      - `GET /mineclaw` (renders `templates/mineclaw.html`)
+      - `POST /api/mineclaw/chat`, `GET/POST /api/mineclaw/sessions`, `GET/DELETE /api/mineclaw/sessions/<id>`
+      - `GET /api/mineclaw/models`, `GET /api/mineclaw/status`
+      - `GET/POST/DELETE /api/mineclaw/memory`, `GET/POST /api/mineclaw/skills/*`
+      - `GET/POST/DELETE /api/mineclaw/jobs/*`, `GET /api/mineclaw/reports/*`
+      - `GET/POST /api/mineclaw/config`
+      - `POST /api/mineclaw/artifacts` (upload), `GET /api/mineclaw/artifacts/<id>/download`
+      - `GET /api/mineclaw/notifications`, `POST /api/mineclaw/notifications/<id>/read`, `GET /api/mineclaw/events` (SSE stream)
+    - Worker push routes (protected by `@require_registered_worker("mineclaw")`):
+      - `POST /api/mineclaw/worker/notify`
+      - `GET/POST /api/mineclaw/worker/artifacts` and `/<id>`
+  - Register blueprint in `app.py`.
+- **Target**:
+  - Toolbox web server proxies all user requests to the Go `mineclaw` worker via `RelayClient`, injects authenticated `user_id`/`user_email`, stages uploads/downloads safely, and stores/streams worker-pushed notifications.
+- **Positive Test Scenarios**:
+  1. Authenticated user sends chat message → forwarded via Relay to `mineclaw` worker → `200`/`201` JSON returned.
+  2. File upload → worker downloads artifact → worker uploads result artifact → user downloads result with correct `Content-Type` and `Content-Disposition`.
+  3. Registered `mineclaw` worker posts to `/api/mineclaw/worker/notify` → persisted in SQLite and visible via `/api/mineclaw/notifications` and SSE `/api/mineclaw/events`.
+- **Negative Test Scenarios**:
+  1. Unauthenticated browser request to `/mineclaw` redirects (`302`) to `/login`; `/api/mineclaw/*` returns `401`.
+  2. POST mutation without valid `X-CSRF-Token` returns `403`.
+  3. User A attempting to download User B's `artifact_id` receives `403 Forbidden`.
+  4. Unregistered worker calling `/api/mineclaw/worker/notify` receives `428`/`401`.
+  5. No healthy `mineclaw` worker registered → returns clean `503` JSON (`"No healthy mineclaw worker is online"`).
+
+---
+
+## WI-14: Mineclaw Web UI & Toolbox Home Page Integration
+
+- **Definition**:
+  - Create `templates/mineclaw.html` following Toolbox's dark UI conventions (`templates/chat.html`):
+    - Sidebar with session list + navigation tabs (`Chat`, `Jobs`, `Reports`, `Skills`, `Memory`, `Notifications` with unread badge, `Settings`).
+    - Chat composer with drag-and-drop & file-picker attachment upload (images/PDFs), model selector with transport badge (`P2P` / `Relay`), Markdown rendering, collapsible tool traces, and downloadable artifact cards.
+    - Management views for Jobs (pause/resume/cancel/progress), Skills (install/update/uninstall/toggle), Reports (preview/download), Memory (search/pin/delete), and Settings.
+  - Add the **Mineclaw** tool card to `templates/index.html`.
+- **Target**:
+  - Users can perform every Mineclaw workflow (chat, file upload/download, job monitoring, skill management, report reading, notifications, config) smoothly from the browser on desktop and mobile viewports.
+- **Positive Test Scenarios**:
+  1. Creating a chat, attaching a file, sending a message, and downloading the returned artifact works with zero console errors.
+  2. Switching between tabs loads live data from `/api/mineclaw/*` and updates unread notification badge in real time.
+  3. Markdown rendering safely displays tables, code blocks, and links.
+- **Negative Test Scenarios**:
+  1. XSS payload in assistant reply or report (`<img src=x onerror=alert(1)>`) is escaped/sanitized and never executes.
+  2. Backend `503`/timeout displays a clear inline error banner and re-enables the Send button (no stuck disabled UI state).
+  3. Uploading an unsupported/oversized file shows a clear client/server error without clearing the typed prompt.
+
+---
+
+## WI-15: End-to-End Verification of All 5 Sample Usage Scenarios
+
+- **Definition**:
+  - Create automated Go + Python integration tests covering all 5 user scenarios end-to-end (with deterministic mocks for external web/SMTP/LLM where needed, plus live-smoke mode against a real `llm-worker`):
+    1. Daily morning social news report + email delivery.
+    2. Hourly NVDA stock analysis + buy/sell signal change alert.
+    3. Lottery ticket image upload → vision extraction → future one-shot draw check → retry when unpublished → winning comparison + notification.
+    4. Multi-chapter novel writing as a `long_running` job with checkpointing and compiled downloadable artifact.
+    5. A3 PDF upload → split into A4-pages PDF → download and verify page count + A4 MediaBox dimensions.
+- **Target**:
+  - All Go tests (`go test ./...`) and Python tests (`python -m unittest discover -s tests -p "test_*.py" -v`) pass 100% with zero skipped critical assertions.
+- **Positive Test Scenarios**:
+  1. Each of the 5 scenarios completes end-to-end and produces the expected scheduled job, report, notification/email, or downloadable artifact.
+- **Negative Test Scenarios**:
+  1. Simulate LLM P2P unreachable during scenario execution → verifies automatic Relay fallback completes the scenario without user-visible failure.
+  2. Simulate Mineclaw restart mid-novel generation → verifies checkpoint resume completes remaining chapters without loss.
+
+---
+
+## WI-16 (Final Iterative Loop): Deploy, Live Validation, Bug-Fix & Performance Optimization
+
+This item repeats as a closed loop until all exit criteria are green.
+
+- **Definition**:
+  1. **Build & Package**:
+     - Cross-compile `mineclaw` binary (`go build -ldflags="-s -w"`) for target host OS/arch.
+     - Add `mineclaw` service entry to `fleet.json` (systemd unit / launchd / Windows scheduled task as appropriate) and deploy Toolbox web updates via `redeploy.sh` / `fleet_deploy.py upgrade`.
+  2. **Live Deployment & Smoke Validation**:
+     - Verify `mineclaw` registers as `healthy` on `/services` dashboard.
+     - Verify P2P-first LLM connectivity (`IPv4`, `IPv6`) in live telemetry, and test Relay fallback by temporarily blocking P2P port.
+     - Execute live manual/automated walkthroughs of all 5 sample scenarios through `https://<host>/mineclaw` (chat, config via chat, A3→A4 PDF split, image vision, scheduled job, email delivery).
+  3. **Performance & Resource Profiling**:
+     - Run `python tests/perf_test.py` against Toolbox `/api/mineclaw/*` endpoints to check p50/p95/p99 latency and QPS.
+     - Profile Go `mineclaw` under concurrent chat + scheduler load (`go test -race ./...`, `pprof` CPU/heap/goroutine leak checks, SQLite WAL size & lock contention checks, relay poll idle CPU/memory footprint).
+  4. **Triage, Fix & Regress**:
+     - Log every bug, race condition, memory/goroutine leak, timeout edge case, or UI glitch discovered.
+     - Fix root causes, add regression tests to prevent recurrence, re-run full Go + Python test suites, and **re-enter Step 1** until clean.
+- **Target (Loop Exit Criteria)**:
+  - Zero open P0/P1 bugs or race conditions (`go test -race ./...` passes).
+  - All 5 sample usage scenarios pass live against the deployed Toolbox + `llm-worker` fleet.
+  - P2P LLM routing succeeds first when reachable; Relay fallback succeeds within <5s failover overhead when P2P is blocked.
+  - Steady-state idle `mineclaw` RSS < 100 MB, zero goroutine leaks over 24h soak, and Toolbox web UI p95 non-LLM API latency < 200 ms.
+- **Positive Test Scenarios**:
+  1. Rolling restart of Toolbox web server (`redeploy.sh`) → `mineclaw` automatically re-registers and resumes relay polling with zero manual intervention.
+  2. Live A3 PDF upload/split/download and live scheduled news email succeed end-to-end on the deployed environment.
+  3. 20-concurrency load test on `/api/mineclaw/sessions` and `/api/mineclaw/notifications` meets latency/error targets (`0%` 5xx).
+- **Negative Test Scenarios**:
+  1. Kill and restart `mineclaw` while a `long_running` novel job is at chapter 3/10 → job resumes automatically and completes.
+  2. Firewall-block direct P2P ports between `mineclaw` and `llm-worker` → requests seamlessly route via Relay Router without user errors.
+  3. Restart `llm-worker` mid-flight → circuit breaker recovers automatically within 30s once `llm-worker` returns healthy.

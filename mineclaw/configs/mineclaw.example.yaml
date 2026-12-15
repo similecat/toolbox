@@ -1,0 +1,31 @@
+# Mineclaw Bootstrap Configuration
+# Copy to mineclaw.yaml and customize before running.
+
+server_url: "https://localhost:5000"
+api_key: "tbx-default-api-key-2026"
+verify_ssl: false
+
+data_dir: "./data"
+worker_id: ""
+worker_name: "Mineclaw Agent"
+machine_id: ""
+
+# Optional P2P HTTP listener (set listen_port: 0 to disable direct P2P listener)
+listen_host: "0.0.0.0"
+listen_port: 0
+heartbeat_interval_sec: 30
+relay_workers: 4
+
+# 32-byte hex or passphrase used to encrypt secrets at rest in SQLite (AES-256-GCM).
+# If omitted, a persistent key is generated and stored in <data_dir>/secret.key.
+encryption_key: ""
+
+# Default runtime configuration (overridable per-user via chat or Web UI)
+defaults:
+  llm.default_model: ""
+  llm.vision_model: ""
+  llm.timeout_sec: "300"
+  llm.prefer_p2p: "true"
+  user.timezone: "UTC"
+  notify.default_channels: "[\"web\"]"
+  search.provider: "duckduckgo"

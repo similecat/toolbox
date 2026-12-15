@@ -71,6 +71,10 @@ KNOWN_SERVICE_CATALOG: Dict[str, Dict[str, Any]] = {
         "model_discriminated": False,
         "direct_backend": True,
     },
+    "mineclaw": {
+        "display_name": "Mineclaw Agent",
+        "model_discriminated": False,
+    },
 }
 
 _WORKER_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")

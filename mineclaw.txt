@@ -1,0 +1,424 @@
+# Mineclaw Implementation Plan (`mineclaw.txt`)
+
+## 1. System Overview & High-Level Architecture
+
+**Mineclaw** is an OpenClaw-inspired autonomous AI assistant consisting of two parts integrated into the existing **Toolbox** fleet:
+
+1. **Mineclaw Backend Server (Go)** — `mineclaw/`
+   - Runs as a standalone Go binary on any backend host (including NAT-bound hosts).
+   - Registers itself with Toolbox Service Discovery as `service_type="mineclaw"` using a Go port of `clients/worker_sdk.py` (`POST /api/services/register`, `POST /api/services/heartbeat`, `POST /api/services/deregister`).
+   - Receives user requests from the Toolbox Python web server over the existing **Reverse-Channel Relay Router** (`GET /api/services/relay/poll`, `POST /api/services/relay/result`) and optionally exposes a direct P2P listener (`/peer/v1/{health,manifest,invoke/<op>}`).
+   - Connects to the fleet's **LLM workers** (`llm-inference` and `llm-worker`) using a **P2P-first, Relay-fallback** router covering `loopback`, `lan_ipv4`, `ipv6`, `hostname`, `public`, and finally Toolbox Relay (`/peer/v1/proxy/...`).
+   - Hosts the core subsystems: **Agent Loop**, **Memory**, **Skills**, **Scheduler**, **Reports**, **Notifications**, **Artifact Store**, and **Chat-driven Configuration**.
+
+2. **Mineclaw Web Interface & Bridge (Python / Flask)** — `mineclaw_web/` + `templates/mineclaw.html`
+   - Mounted in `app.py` alongside `chat/`, `relay/`, and `service_discovery/`.
+   - Authenticated via Toolbox's existing session/CSRF and API-key gates.
+   - Forwards chat messages, file uploads (images, PDFs), and management actions to the Go `mineclaw` worker through `app.extensions["relay_client"]` (`POST /peer/v1/proxy/service/mineclaw/<operation>`).
+   - Receives proactive notifications and generated artifacts pushed by the Go `mineclaw` worker (for scheduled/long-running jobs) so users see real-time alerts, reports, and downloadable files in the web UI.
+
+```
+Browser (templates/mineclaw.html)
+   │  HTTPS (Session + CSRF, multipart upload, SSE/polling for notifications)
+   ▼
+Toolbox Web Server (Python/Flask: app.py + mineclaw_web/)
+   │  1) Relay RPC: /peer/v1/proxy/service/mineclaw/<op>
+   │  2) Worker Push Callbacks: /api/mineclaw/worker/{notify,artifact}
+   ▼
+Relay Router (relay/relay_router.py)  ◄──── Long-poll: /api/services/relay/poll & /result
+   │
+   ▼
+Mineclaw Backend (Go: mineclaw/)
+   ├── Agent Runtime (ReAct tool loop, multimodal, background job handoff)
+   ├── Memory System (SQLite + FTS5 + user profile/facts)
+   ├── Skill System (install / uninstall / update / sandboxed exec)
+   ├── Scheduler (long-running, one-shot future, cron/interval repeat)
+   ├── Report System (Markdown / HTML / PDF + diffing)
+   ├── Notification System (Web push to Toolbox + SMTP Email)
+   ├── Configuration System (layered config + chat-editable tools)
+   └── LLM Transport Client (P2P-first: loopback → lan_ipv4 → ipv6 → hostname → public → Relay fallback)
+          │
+          ▼
+   LLM Worker Fleet (clients/llm_worker.py: llm-inference & llm-worker)
+```
+
+---
+
+## 2. Repository & Directory Layout
+
+### 2.1 Go Backend (`mineclaw/`)
+```
+mineclaw/
+├── go.mod                          # Go 1.22+, minimal deps (modernc.org/sqlite, robfig/cron/v3, pdfcpu, gopkg.in/yaml.v3)
+├── go.sum
+├── cmd/mineclaw/
+│   └── main.go                     # CLI flags, bootstrap config, graceful SIGINT/SIGTERM shutdown
+├── configs/
+│   └── mineclaw.example.yaml       # Sample bootstrap config
+└── internal/
+    ├── mesh/                       # Toolbox Service Discovery + P2P + Relay SDK in Go
+    │   ├── runtime.go              # Register, 30s heartbeat, lease headers, deregister
+    │   ├── endpoints.go            # IPv4/IPv6/public IP discovery (mirrors worker_sdk.py)
+    │   ├── p2p_server.go           # Optional /peer/v1/{health,manifest,invoke/<op>} HTTP server
+    │   ├── relay_poller.go         # Long-poll /api/services/relay/poll & post /api/services/relay/result
+    │   └── peer_auth.go            # Offline HMAC X-Peer-Token verification
+    ├── llm/                        # P2P-first + Relay-fallback LLM client
+    │   ├── discovery.go            # Cached /api/services/discover/{llm-inference,llm-worker} w/ ETag
+    │   ├── transport.go            # Ordered endpoint probing (IPv4/IPv6/direct/P2P) + circuit breaker + relay fallback
+    │   ├── client.go               # OpenAI-compatible ChatCompletion, ToolCalls, Vision (image_url), Models list
+    │   └── types.go                # OpenAI request/response & tool call structs
+    ├── store/                      # SQLite WAL persistence
+    │   ├── db.go                   # Connection pool, PRAGMAs, migrations
+    │   └── migrations.sql          # Tables: sessions, messages, memories, jobs, job_runs, reports, notifications, configs, skills, artifacts
+    ├── config/                     # Layered configuration + chat tools
+    │   ├── manager.go              # Global + per-user KV config, AES-GCM secret encryption, schema validation
+    │   └── tools.go                # config_get, config_set, config_list, config_reset
+    ├── memory/                     # User memory system
+    │   ├── store.go                # Short-term summaries + long-term FTS5 memories + pinned preferences
+    │   ├── extractor.go            # Optional background fact extraction & consolidation
+    │   └── tools.go                # memory_save, memory_search, memory_list, memory_delete
+    ├── skills/                     # Skill management & execution engine
+    │   ├── manifest.go             # skill.yaml schema (name, version, source, tools, permissions, entrypoint)
+    │   ├── manager.go              # install (git/zip/local/registry), uninstall, update, enable/disable, list
+    │   ├── runner.go               # Sandboxed subprocess / HTTP / Go-builtin tool executor with timeouts
+    │   └── builtins/               # Built-in skills shipped with Mineclaw
+    │       ├── websearch.go        # Web search (DuckDuckGo/SearXNG/Tavily/Brave configurable) & web_fetch
+    │       ├── pdf.go              # PDF inspect, A3→A4 split/tile, merge, extract text (via pdfcpu)
+    │       ├── stock.go            # Market quote/OHLCV fetch + indicator calc (SMA/EMA/RSI/MACD) + signal state
+    │       ├── vision.go           # Image inspection via vision-capable LLM worker (+ optional OCR)
+    │       ├── novel.go            # Structured multi-chapter outline/draft/edit/compile workflow
+    │       └── files.go            # Read/write workspace artifacts scoped to user/session
+    ├── scheduler/                  # Job scheduler (long-running, future, repeat)
+    │   ├── scheduler.go            # Cron/interval/one-shot ticker + worker pool for long-running jobs
+    │   ├── executor.go             # Runs agent prompt or skill action, tracks state diff, handles retries
+    │   └── tools.go                # schedule_create, schedule_list, schedule_pause, schedule_delete, job_status
+    ├── reports/                    # Report generation & storage
+    │   ├── generator.go            # Renders Markdown, HTML (email-ready), and optional PDF
+    │   └── store.go                # Persists reports, supports diffing against previous run
+    ├── notify/                     # Notification router
+    │   ├── router.go               # Dispatches to Web UI inbox + Email (SMTP) with retry & quiet hours
+    │   ├── email.go                # SMTP (STARTTLS/TLS) MIME builder (HTML + text + attachments)
+    │   └── webpush.go              # Calls Toolbox /api/mineclaw/worker/notify
+    ├── artifacts/                  # File upload/download bridge
+    │   └── store.go                # Local artifact storage + upload/download via Toolbox web server
+    ├── agent/                      # OpenClaw-style ReAct orchestrator
+    │   ├── engine.go               # System prompt assembly (memories + skills + user config + time) + tool loop
+    │   ├── registry.go             # Unified tool registry (core tools + active skill tools)
+    │   └── handlers.go             # Relay RPC operation handlers invoked by Toolbox web server
+    └── testutil/                   # Fake relay, fake llm-worker (IPv4/IPv6), integration helpers
+```
+
+### 2.2 Python Web Server Integration (existing repo root)
+```
+mineclaw_web/
+├── __init__.py                     # Exports create_mineclaw_blueprint
+├── blueprint.py                    # /mineclaw page + /api/mineclaw/* user APIs + /api/mineclaw/worker/* callbacks
+└── artifacts.py                    # Safe local staging for user uploads (images, PDFs) & Mineclaw output downloads
+templates/
+└── mineclaw.html                   # Full Mineclaw web UI (chat, attachments, jobs, skills, memory, reports, notifications, settings)
+```
+Existing files to touch minimally:
+- `app.py`: Register `create_mineclaw_blueprint(validate_csrf=validate_csrf)` and add `/mineclaw/artifacts/` to download auth handling if needed.
+- `db.py`: Add lightweight tables for web-side Mineclaw notifications (`mineclaw_notifications`) and artifact metadata (`mineclaw_artifacts`) so proactive notifications and file downloads remain available even if the Go worker restarts.
+- `service_discovery/store.py`: Add `"mineclaw"` to `KNOWN_SERVICE_CATALOG` with `display_name: "Mineclaw Agent"`.
+- `templates/index.html`: Add the **Mineclaw** tool card linking to `/mineclaw`.
+
+---
+
+## 3. Core Subsystem Designs
+
+### 3.1 Go Service Mesh & P2P-First LLM Transport (`internal/mesh`, `internal/llm`)
+
+#### Service Registration & Relay Reception
+- On startup, Mineclaw calls `POST /api/services/register` with:
+  - `service_type: "mineclaw"`, `worker_id: "mineclaw-<host>-<pid>"`, `capabilities: {"transport": ["p2p", "relay"], "features": ["memory", "skills", "scheduler", "reports", "notify", "config"]}`.
+  - Stores `worker_lease_token`, `peer_auth_token`, and `peer_verify_secret`.
+- Runs a background heartbeat goroutine every 30s (`POST /api/services/heartbeat`); handles HTTP `205 Reset Content` by re-registering automatically.
+- Runs a relay long-poll loop (`GET /api/services/relay/poll?wait_sec=25`) with concurrent worker goroutines that dispatch operations and post results to `POST /api/services/relay/result`.
+- Note on payload size: Relay router supports up to `32 MiB` (`DEFAULT_MAX_BODY_BYTES`), and timeouts up to `900s` (`MAX_RELAY_TIMEOUT_SEC`). For files larger than ~10 MiB (e.g., large PDFs), Toolbox stages the file as an artifact and passes an `artifact_id` + download URL over relay instead of base64-inlining large binaries.
+
+#### P2P-First, Relay-Fallback LLM Client (`internal/llm/transport.go`)
+When Mineclaw needs an LLM completion (for a specific `model` or auto-selected model):
+1. **Discover Peers**:
+   - Query `GET /api/services/discover/llm-inference` and `GET /api/services/discover/llm-worker` (cached 60s with `ETag` / `If-None-Match`; force-refreshed on failure).
+   - Filter healthy peers (`health_status == "healthy"`, `worker_status` in `{"serving", "idle", "busy"}`) matching the requested model if specified.
+2. **Rank & Probe P2P Paths First**:
+   - Build an ordered list of direct candidate transports per peer:
+     1. **`llm-inference` direct endpoints** (OpenAI `/v1/chat/completions` with `Authorization: Bearer <capabilities.backend_api_key>`), ranked by scope:
+        - Same `machine_id`: `loopback` → `lan_ipv4` → `ipv6` → `hostname` → `public`
+        - Different `machine_id`: `lan_ipv4` → `ipv6` → `hostname` → `public` (skip `loopback`)
+     2. **`llm-worker` P2P RPC endpoints** (`POST {base}/peer/v1/invoke/proxy_chat` with `X-Peer-Token` + `X-API-Key` + `X-Caller-Worker-Id`), ranked by the same IPv4/IPv6/hostname/public scope order.
+   - **Fast Dual-Stack Probing**:
+     - Use a short TCP dial timeout (e.g., `2s`) for each P2P endpoint while keeping the full HTTP read timeout generous (`300s`–`600s` for long generations).
+     - Correctly bracket IPv6 literals (`http://[2001:db8::1]:8080/...`) and use explicit `net.Dialer` network families (`tcp4` for IPv4 scopes, `tcp6` for `ipv6` scope) so Go's dialer tests every advertised protocol cleanly.
+     - Optional Happy-Eyeballs racing between top `lan_ipv4` and `ipv6` endpoints of the same peer to minimize connection latency.
+     - Maintain a per-endpoint and per-peer circuit breaker (e.g., 30s cooldown after dial/5xx failure; never retry 4xx application errors on other endpoints).
+     - Cache the last-known-good endpoint per peer so subsequent calls succeed on the first try.
+3. **Relay Router Fallback**:
+   - If all direct P2P endpoints across all candidate peers fail (or peers advertise no reachable endpoints because they are behind strict NAT/CGNAT):
+     - Invoke `POST {server_url}/peer/v1/proxy/worker/{worker_id}/proxy_chat?timeout=300` (or `/peer/v1/proxy/service/llm-worker/proxy_chat`) using `X-API-Key`, `X-Worker-Id`, and `X-Service-Type: mineclaw`.
+   - Record telemetry metrics (`llm_p2p_ipv4_ok`, `llm_p2p_ipv6_ok`, `llm_p2p_direct_ok`, `llm_relay_fallback_ok`) exposed in heartbeats and Mineclaw status.
+
+---
+
+### 3.2 Relay RPC Contract (Web Server ↔ Go Mineclaw)
+
+All operations are invoked via `POST /peer/v1/proxy/service/mineclaw/<operation>` with JSON payloads carrying `user_id` and `user_email` (injected by Flask from the authenticated session, never trusted from browser input):
+
+| Operation | Purpose |
+|---|---|
+| `chat_send` | Send a user chat message (+ optional `attachments: [{artifact_id, filename, mime_type}]`, `session_id`, `model`). Returns assistant reply, tool traces, generated artifacts, and any spawned background `job_id`. |
+| `sessions_list` / `session_get` / `session_delete` | Manage Mineclaw conversation sessions and message history. |
+| `models_list` | Returns live models discovered from `llm-worker` / `llm-inference` plus transport health summary (P2P vs Relay). |
+| `memory_list` / `memory_upsert` / `memory_delete` | View/search/manage user memories from UI or chat. |
+| `skills_list` / `skill_install` / `skill_uninstall` / `skill_update` / `skill_toggle` | Full skill lifecycle management. |
+| `jobs_list` / `job_get` / `job_cancel` / `job_pause` / `job_resume` / `job_delete` | Inspect and control scheduled / long-running jobs and view run history. |
+| `reports_list` / `report_get` | List and read generated reports (Markdown/HTML/PDF). |
+| `config_get` / `config_set` | Read/update user or global Mineclaw configuration (secrets masked on read). |
+| `status` | Worker health, active jobs, LLM transport stats, loaded skills. |
+
+---
+
+### 3.3 Memory System (`internal/memory`)
+
+- **Storage**: SQLite tables in Mineclaw's local DB (`data/mineclaw.db`):
+  - `memories(id, user_id, category, key, content, tags_json, importance, pinned, source_session_id, created_at, updated_at, last_accessed_at)`
+  - `memories_fts` (SQLite FTS5 virtual table indexing `content`, `key`, `tags_json`) for fast keyword/BM25 retrieval.
+  - `session_summaries(session_id, summary_text, last_msg_id, updated_at)` for compressing long conversations without losing context.
+- **Categories**: `profile` (user email, timezone, language, preferences), `fact` (long-term knowledge), `project` (ongoing tasks like a novel or portfolio), `episodic` (past job/chat takeaways).
+- **Prompt Injection**: On each `chat_send` or scheduled job run, Mineclaw injects:
+  1. All `pinned` / `profile` memories for `user_id`.
+  2. Top-K (`K=8`) FTS5-matched memories relevant to the current user message.
+  3. Recent conversation window + rolling `session_summary`.
+- **Agent Tools**: `memory_save`, `memory_search`, `memory_delete`, `memory_pin`.
+
+---
+
+### 3.4 Skill System (`internal/skills`)
+
+- **Skill Package Format** (stored under `<data_dir>/skills/<skill_name>/`):
+  ```yaml
+  # skill.yaml
+  name: stock-analysis
+  version: 1.0.0
+  description: Fetch stock quotes, compute technical indicators, and detect buy/sell signals.
+  runtime: builtin | executable | python | node | http
+  entrypoint: run.py            # for script/executable skills
+  permissions:
+    network: true
+    filesystem: workspace_only
+    timeout_sec: 60
+  config_schema:
+    - key: alpha_vantage_key
+      secret: true
+      required: false
+  tools:
+    - name: stock_analyze
+      description: Analyze a ticker symbol and return price, indicators, and buy/sell signal.
+      parameters:
+        type: object
+        properties:
+          symbol: { type: string }
+          interval: { type: string, enum: ["1h", "1d"] }
+        required: [symbol]
+  ```
+  Plus an optional `SKILL.md` providing usage instructions injected into the agent's prompt when the skill is enabled.
+- **Lifecycle Operations** (callable via both Web UI and chat tools `skill_install`, `skill_uninstall`, `skill_update`, `skill_list`):
+  - **Install**: From a Git repository URL (shallow clone + tag/branch pin), `.zip`/`.tar.gz` URL, local directory, or curated registry index. Validates `skill.yaml`, verifies no tool-name collision, installs into `<data_dir>/skills/<name>`, records metadata + commit/checksum in `skills` table, and hot-reloads the tool registry.
+  - **Update**: Pulls latest version from recorded `source_url`, validates manifest, atomically swaps directory (with rollback on validation failure), and reloads tools.
+  - **Uninstall**: Disables skill, removes files from `<data_dir>/skills/<name>`, deletes DB record, and unregisters tools.
+- **Security & Isolation**:
+  - Subprocess skills run with `context.WithTimeout`, restricted `CWD` (`<data_dir>/workspace/<user_id>`), sanitized environment (only explicitly declared config keys passed), and JSON-over-stdin/stdout protocol.
+  - Built-in skills (`web-search`, `pdf-tools`, `stock-analysis`, `vision`, `novel-writer`, `files`) are compiled into the Go binary for zero-dependency reliability and can still be enabled/disabled per user.
+
+---
+
+### 3.5 Scheduler System (`internal/scheduler`)
+
+- **Database Schema**:
+  - `scheduled_jobs(id, user_id, session_id, name, kind, schedule_expr, timezone, next_run_at, status, payload_json, state_json, notify_policy, max_retries, retry_count, created_at, updated_at)`
+    - `kind`:
+      - `long_running` — immediate async background execution with checkpointing in `state_json` (survives restarts; supports pause/resume/cancel).
+      - `once` — future one-shot execution at `next_run_at` (RFC3339 in user's timezone).
+      - `repeat` — recurring cron expression (`0 7 * * *`) or interval (`every 1h`), optionally bounded by active windows (e.g., market hours).
+    - `notify_policy`: `always`, `on_change` (compares structured fingerprint/signal in `state_json`), `on_error`, `silent`.
+  - `job_runs(id, job_id, started_at, finished_at, status, output_summary, report_id, artifact_ids_json, error)`
+- **Execution Engine**:
+  - 1-second tick loop queries due jobs (`status='active' AND next_run_at <= now`), claims them atomically, and dispatches to a bounded goroutine worker pool.
+  - Each run executes either a direct skill pipeline or a full Agent loop with the job's prompt + `state_json` (previous state).
+  - Supports **self-rescheduling**: if a future job (e.g., lottery result check) runs and finds results are not yet published on the web, the agent/executor reschedules a retry 15–30 minutes later up to `max_retries`.
+
+---
+
+### 3.6 Report System (`internal/reports`)
+
+- Stores generated reports in `reports(id, user_id, job_id, session_id, title, report_type, markdown_body, html_body, structured_json, artifact_id, created_at)`.
+- **Rendering Pipeline**:
+  - Converts Markdown → sanitized HTML (styled template suitable for email clients and web viewing).
+  - Optional PDF export for archival/download.
+  - Supports **state diffing**: `structured_json` stores machine-readable fields (e.g., `{"symbol": "NVDA", "signal": "BUY", "price": 142.50}`) so the scheduler can compare against the previous report to detect changes.
+
+---
+
+### 3.7 Notification System (`internal/notify`)
+
+- **Channels**:
+  1. **Web Message (Toolbox Push)**:
+     - Mineclaw calls `POST {server_url}/api/mineclaw/worker/notify` (authenticated with `X-API-Key` + `X-Worker-Id` + `X-Worker-Lease`).
+     - Toolbox persists the notification in `mineclaw_notifications` (linked to `user_id`, optional `session_id`, `report_id`, `artifact_ids`) and appends an assistant message into the user's session if configured.
+     - Browser receives it via SSE (`/api/mineclaw/events`) or lightweight polling, displaying a toast + unread badge.
+  2. **Email (SMTP)**:
+     - Configured via chat or config UI (`smtp.host`, `smtp.port`, `smtp.username`, `smtp.password`, `smtp.from`, `user.email`).
+     - Sends multipart `text/plain` + `text/html` MIME emails with optional file attachments (e.g., PDFs, novel drafts, reports).
+- **Reliability**: Retries failed deliveries with exponential backoff (1m, 5m, 15m) and logs outcomes in `notification_logs`.
+
+---
+
+### 3.8 Configuration System & Chat-Driven Configuration (`internal/config`)
+
+- **Two Layers**:
+  1. **Bootstrap Config (`mineclaw.yaml` / env vars)**: `server_url`, `api_key`, `data_dir`, `listen_host`, `listen_port`, `encryption_key` (for encrypting stored secrets in SQLite).
+  2. **Dynamic Runtime Config (SQLite `configs` table, scoped by `user_id` or `global`)**:
+     - `llm.default_model`, `llm.vision_model`, `llm.timeout_sec`, `llm.prefer_p2p` (default `true`)
+     - `user.timezone` (e.g., `Asia/Shanghai`, `America/New_York`), `user.email`
+     - `notify.default_channels` (`["web", "email"]`), `notify.quiet_hours`
+     - `smtp.host`, `smtp.port`, `smtp.username`, `smtp.password` (encrypted), `smtp.from`
+     - `search.provider` (`duckduckgo` / `searxng` / `tavily` / `brave`), `search.api_key` (encrypted)
+     - `skills.<name>.*` (per-skill settings)
+- **Chat-Driven Configuration**:
+  - Users can say things like:
+    - *"Set my email to alice@example.com and timezone to Asia/Shanghai."*
+    - *"Use Qwen3-32B as my default model."*
+    - *"Configure SMTP host smtp.gmail.com port 587 with username alice@gmail.com."*
+  - The agent invokes `config_set(key, value)` / `config_get(key)` / `config_list()`.
+  - Secret fields are automatically encrypted at rest (AES-256-GCM) and always returned masked (`****`) in tool outputs and UI responses.
+
+---
+
+### 3.9 Artifact / File Transfer Bridge (`internal/artifacts` + `mineclaw_web/artifacts.py`)
+
+To support image uploads (lottery tickets), PDF uploads (A3 PDF), and large outputs (A4 PDF, novel files) cleanly over NAT:
+1. **User Upload**: Browser uploads file to `POST /api/mineclaw/artifacts` (multipart form, CSRF-protected). Flask saves it under `data/mineclaw_artifacts/<user_id>/<artifact_id>` and returns `{artifact_id, filename, mime_type, size_bytes}`.
+2. **Chat Reference**: `chat_send` passes `attachments: [{artifact_id, ...}]` via relay to Mineclaw.
+3. **Worker Download**: Mineclaw downloads the file from `GET {server_url}/api/mineclaw/worker/artifacts/<artifact_id>` using worker lease headers.
+4. **Worker Upload (Output)**: When Mineclaw produces an output file (split A4 PDF, compiled novel `.md`/`.epub`), it uploads it to `POST {server_url}/api/mineclaw/worker/artifacts` and attaches the resulting `artifact_id` + download link (`/api/mineclaw/artifacts/<artifact_id>/download`) to the chat reply, report, or notification.
+
+---
+
+## 4. End-to-End Walkthroughs of the 5 Sample Scenarios
+
+### Scenario 1: Daily Morning Social News Report & Email
+- **User Prompt**: *"Generate a social news report every morning at 8:00 AM and email it to me."*
+- **Flow**:
+  1. Agent checks `config_get("user.email")` and `config_get("user.timezone")` (asks user if missing, or uses Toolbox account email as default).
+  2. Agent calls `schedule_create(kind="repeat", schedule_expr="0 8 * * *", timezone=user_tz, name="Daily Social News Report", notify_policy="always", channels=["web", "email"], prompt="Search trending social news from the past 24 hours, summarize top stories with sources, generate a formatted report, and email it.")`.
+  3. Every morning at 08:00, Scheduler invokes the Agent → uses `web_search` + `web_fetch` skills → calls LLM (P2P-first) to synthesize categorized news with links → `reports.Generate` renders Markdown + HTML → `notify.Send` emails the HTML report and posts a summary to the Mineclaw web inbox.
+
+### Scenario 2: Hourly NVIDIA (NVDA) Stock Analysis & Buy/Sell Signal Change
+- **User Prompt**: *"Analyze NVIDIA (NVDA) stock price via the stock-analysis skill and report every hour or when the buy/sell signal changes."*
+- **Flow**:
+  1. Agent verifies `stock-analysis` skill is installed/enabled (offers to install if absent).
+  2. Agent calls `schedule_create(kind="repeat", schedule_expr="0 * * * *", name="NVDA Stock Monitor", payload={"skill": "stock-analysis", "symbol": "NVDA", "notify_mode": "hourly_or_signal_change"}, state_json={"last_signal": null})`.
+     - If user specifically wants *only* on signal change (e.g., polling every 15m, notifying on change) or *every hour + immediate alert on signal flip*, the job stores `last_signal` (`BUY` / `HOLD` / `SELL`) in `state_json`.
+  3. Each run fetches NVDA price & OHLCV → computes indicators (e.g., RSI, MACD, EMA crossover) → LLM generates concise rationale + structured `{signal, price, confidence, key_levels}` → compares `signal != state.last_signal` → marks `signal_changed: true` (high-priority notification via Web + Email) and updates `state_json`.
+
+### Scenario 3: Lottery Ticket Photo → Future Draw Result Check
+- **User Prompt**: User uploads a photo of a lottery ticket and says *"Check this lottery ticket when the results come out."*
+- **Flow**:
+  1. Browser uploads image via `/api/mineclaw/artifacts` → `chat_send` forwards `artifact_id`.
+  2. Mineclaw downloads the image and invokes the `vision` skill (sends image to a vision-capable `llm-worker` / `llm-inference` model via OpenAI `image_url` base64 content, with clear error/fallback if no vision model is online).
+  3. Vision extraction returns structured JSON: `{lottery_name, draw_number, draw_date, draw_time, numbers, timezone}`.
+  4. Agent saves the ticket details to **Memory** (`category="project"`), replies confirming the extracted numbers & draw date, and calls `schedule_create(kind="once", run_at=draw_time + 30m, max_retries=6, name="Check Lottery Result", payload={...})`.
+  5. At draw time, Scheduler wakes up → Agent uses `web_search` + `web_fetch` to look up official winning numbers for that lottery & draw date.
+     - If results are not published yet, job returns `retry_after: 20m`.
+     - Once found, Agent compares ticket numbers vs. winning numbers, generates a clear result report, and notifies the user via Web message + Email.
+
+### Scenario 4: Writing a Novel on a Topic (Long-Running Job)
+- **User Prompt**: *"Write a 10-chapter sci-fi novel about a forgotten orbital lighthouse."*
+- **Flow**:
+  1. Because generating a full novel exceeds a single synchronous HTTP/chat turn, Agent spawns a `kind="long_running"` job via `schedule_create` and immediately replies with the `job_id` and initial premise.
+  2. Background worker executes a checkpointed state machine stored in `state_json`:
+     - Step 1: Generate story bible (characters, world rules, 10-chapter outline) → save to `state_json` & Memory.
+     - Step 2..11: Generate each chapter sequentially, passing the story bible + previous chapter summary to maintain continuity, saving each chapter to disk & updating progress (`chapter 4/10`) after every step (survives restarts/LLM hiccups).
+     - Step 12: Compile all chapters into a clean Markdown (and optional EPUB/TXT) artifact, upload to `/api/mineclaw/worker/artifacts`, create a summary report, and notify the user with a download link.
+
+### Scenario 5: Split an A3 PDF into A4 Pages
+- **User Prompt**: User uploads `poster_a3.pdf` and says *"Split this A3 PDF into a PDF with A4 pages."*
+- **Flow**:
+  1. Browser uploads `poster_a3.pdf` to `/api/mineclaw/artifacts`; `chat_send` passes `artifact_id`.
+  2. Mineclaw downloads the PDF and calls the built-in `pdf-tools` skill (`pdf_split_a3_to_a4`):
+     - Inspects each page's MediaBox/CropBox dimensions (landscape A3 ≈ 1190×842 pt → split vertically into Left A4 + Right A4; portrait A3 ≈ 842×1190 pt → split horizontally into Top A4 + Bottom A4; supports configurable reading order L→R or R→L).
+     - Uses `pdfcpu` (pure Go, no external binary required) to crop/tile each A3 page into two A4 pages and assemble the output PDF.
+  3. Mineclaw uploads `poster_a4.pdf` via `/api/mineclaw/worker/artifacts`, and replies in chat with page count verification and a direct download button.
+
+---
+
+## 5. Web UI Design (`templates/mineclaw.html`)
+
+Consistent with `templates/chat.html` dark theme, extended with a clean workspace shell:
+- **Left Sidebar**:
+  - `+ New Chat` button & session list
+  - Navigation tabs: **Chat**, **Jobs & Schedule**, **Reports**, **Skills**, **Memory**, **Notifications** (with unread badge), **Settings**
+- **Top Bar**:
+  - Model selector (populated from `/api/mineclaw/models`, showing transport badge: `P2P IPv4`, `P2P IPv6`, or `Relay`)
+  - Mineclaw worker online/offline indicator
+- **Chat Pane**:
+  - Markdown rendering (with code blocks, tables, inline image previews, and downloadable artifact cards)
+  - Collapsible tool-call trace (shows which skills/tools ran)
+  - Attachment upload button & drag-and-drop zone (images + PDFs)
+- **Management Panes**:
+  - **Jobs**: Active/paused/completed jobs, next run time, progress bar for long-running jobs, pause/resume/cancel buttons, run history modal.
+  - **Skills**: Installed skills list, Enable/Disable toggle, Update button, Uninstall button, and "Install from Git/URL" form.
+  - **Reports**: Searchable list of generated reports with rendered HTML/Markdown preview and download.
+  - **Memory**: Searchable user memory cards with pin/delete controls.
+  - **Settings**: Quick view of current config (with hint that everything can also be changed via chat).
+
+---
+
+## 6. Phased Implementation Roadmap
+
+### Phase 1: Foundation — Go Service Mesh, Relay Poller & P2P-First LLM Client
+- Initialize `mineclaw/go.mod` and project skeleton.
+- Implement `internal/mesh` (Service Discovery registration, 30s heartbeat, lease headers, relay long-poll loop, optional P2P server).
+- Implement `internal/llm` (peer discovery for `llm-inference` + `llm-worker`, IPv4/IPv6/loopback/public endpoint ranking, fast TCP dial probing, circuit breaker, and Relay Router fallback).
+- Add `"mineclaw"` to `KNOWN_SERVICE_CATALOG` in `service_discovery/store.py`.
+- **Verification**: Unit tests with mock IPv4/IPv6/relay servers verifying P2P-first ordering and automatic relay fallback when P2P is unreachable.
+
+### Phase 2: Storage, Config, Memory & Core Agent Loop
+- Implement `internal/store` (SQLite WAL + migrations).
+- Implement `internal/config` (bootstrap YAML + encrypted dynamic SQLite config + chat tools).
+- Implement `internal/memory` (FTS5 long-term memory + rolling session summaries + chat tools).
+- Implement `internal/agent` (OpenAI tool-calling ReAct loop + relay operation handlers).
+- **Verification**: End-to-end chat via relay with memory persistence and chat-driven config updates.
+
+### Phase 3: Python Web Blueprint, Artifact Bridge & Web UI
+- Add `mineclaw_notifications` and `mineclaw_artifacts` tables to `db.py`.
+- Create `mineclaw_web/` blueprint (`/mineclaw`, `/api/mineclaw/*`, `/api/mineclaw/worker/*`, SSE/poll notifications, file upload/download).
+- Create `templates/mineclaw.html` and add card in `templates/index.html`.
+- Register blueprint in `app.py`.
+- **Verification**: Flask `pytest`/`unittest` suite covering auth, CSRF, relay forwarding, artifact upload/download, and worker notification push.
+
+### Phase 4: Skill System & Built-in Skills
+- Implement `internal/skills` (`skill.yaml` manifest, install/uninstall/update, sandboxed subprocess runner, hot-reload).
+- Implement built-in skills:
+  - `web-search` & `web-fetch`
+  - `pdf-tools` (including A3→A4 splitting via `pdfcpu`)
+  - `stock-analysis` (quote/OHLCV + RSI/MACD/EMA + signal detection)
+  - `vision` (multimodal image forwarding to LLM worker)
+  - `novel-writer` (outline + chaptered generation)
+- **Verification**: Unit tests for skill install/update/uninstall and each built-in skill (including verifying an A3 PDF splits into 2× A4 pages with expected MediaBox dimensions).
+
+### Phase 5: Scheduler, Reports & Notifications
+- Implement `internal/scheduler` (`long_running`, `once`, `repeat` jobs, timezone support, retries, checkpointing, state diffing).
+- Implement `internal/reports` (Markdown → HTML rendering + storage + diffing).
+- Implement `internal/notify` (Web push callback + SMTP email with HTML & attachments).
+- **Verification**: Integration tests exercising all 5 sample scenarios (scheduled news + mock SMTP, NVDA signal-change trigger, lottery ticket future job + retry, multi-chapter novel job checkpoint/resume, A3→A4 PDF split).
+
+---
+
+## 7. Key Edge Cases & Engineering Guardrails
+
+- **Relay Timeout vs. Long-Running Work**: Relay calls cap at `900s` (and browsers typically time out around `60–120s`). Any task expected to exceed ~45s (novel writing, multi-step research) is automatically handed off to a `long_running` scheduler job, returning an immediate acknowledgement + `job_id`, then pushing completion via Notification.
+- **IPv6 & Dual-Stack Pitfalls**: Always bracket IPv6 hosts in URLs (`net.JoinHostPort`), use short dial timeouts (`2s`) so unreachable IPv6 or LAN IPs do not stall requests, and never fall back to `loopback` for peers on a different `machine_id`.
+- **Security & Multi-User Isolation**: Every DB query, memory lookup, artifact path, scheduled job, and config entry is strictly scoped by `user_id` injected by the authenticated Flask session. Subprocess skills cannot escape their per-user workspace directory. Secret config values are encrypted at rest and never echoed back to the LLM or browser.
+- **Restart Resilience**: All scheduled jobs, long-running job checkpoints, memories, configs, and reports live in SQLite WAL. On startup, Mineclaw resumes any `running` long-running jobs from their last checkpoint and catches up missed `once` jobs within a configurable grace window.

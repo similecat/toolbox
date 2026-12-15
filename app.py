@@ -39,6 +39,7 @@ from service_discovery import (
 )
 from relay import RelayClient, create_relay_blueprint
 from chat import create_chat_blueprint
+from mineclaw_web import create_mineclaw_blueprint
 from ssl_utils import ensure_self_signed_cert
 
 app = Flask(__name__)
@@ -1052,6 +1053,15 @@ app.register_blueprint(
 # ChatGPT-like chat tool: LLM responses are relay RPC calls to llm-worker peers.
 app.register_blueprint(
     create_chat_blueprint(
+        validate_csrf=validate_csrf,
+    )
+)
+
+# Mineclaw autonomous AI assistant portal, SSE notifications, and artifact bridge.
+app.register_blueprint(
+    create_mineclaw_blueprint(
+        project_root=os.path.dirname(os.path.abspath(__file__)),
+        get_csrf_token=get_csrf_token,
         validate_csrf=validate_csrf,
     )
 )
