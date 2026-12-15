@@ -477,6 +477,120 @@ def _upload_and_restart(conn: MachineConn, svc: Dict[str, Any], upgrade: Dict[st
 
         return False, f"{name}: upgrade manager {manager!r} not supported for script upgrades"
 
+    if up_type == "go_binary":
+        module_dir = PROJECT_ROOT / (upgrade.get("module_dir") or "")
+        pkg = upgrade.get("package") or "."
+        bin_name = upgrade.get("binary_name") or name
+        worker_dir = svc.get("worker_dir")
+        if not module_dir.is_dir():
+            return False, f"{name}: Go module dir not found locally: {module_dir}"
+        if not worker_dir:
+            return False, f"{name}: go_binary upgrade requires 'worker_dir'"
+
+        # Determine target GOOS/GOARCH from remote uname
+        rc_u, out_u, _ = conn.run("uname -s; uname -m")
+        u_lines = [l.strip().lower() for l in out_u.splitlines() if l.strip()]
+        goos = "darwin" if (u_lines and "darwin" in u_lines[0]) else "linux"
+        arch_raw = u_lines[1] if len(u_lines) > 1 else "x86_64"
+        goarch = "arm64" if arch_raw in ("arm64", "aarch64") else "amd64"
+
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="fleet_go_") as local_tmp:
+            local_bin = Path(local_tmp) / bin_name
+            env = os.environ.copy()
+            env["GOOS"] = goos
+            env["GOARCH"] = goarch
+            env["CGO_ENABLED"] = "0"
+            info(f"{host} / {name}: cross-compiling {pkg} for {goos}/{goarch}...")
+            proc = subprocess.run(
+                ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(local_bin), pkg],
+                cwd=str(module_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                return False, f"{name}: go build failed: {(proc.stderr or proc.stdout).strip()}"
+
+            tmp_dir = f"/tmp/fleet_deploy_{os.getpid()}_{name}"
+            rc0, _, err0 = conn.sudo_run(
+                f"rm -rf {shlex.quote(tmp_dir)} && mkdir -p {shlex.quote(tmp_dir)} && chmod 777 {shlex.quote(tmp_dir)}"
+            )
+            if rc0 != 0:
+                return False, f"{name}: could not create temp dir {tmp_dir}: {(err0 or '').strip()}"
+
+            conn.put_file(local_bin, f"{tmp_dir}/{bin_name}")
+            conn.sudo_run(f"mkdir -p {shlex.quote(worker_dir)} {shlex.quote(worker_dir + '/data')}")
+            rc1, _, err1 = conn.sudo_run(
+                f"install -m 755 {shlex.quote(tmp_dir + '/' + bin_name)} {shlex.quote(worker_dir + '/' + bin_name)}"
+            )
+            conn.sudo_run(f"rm -rf {shlex.quote(tmp_dir)}")
+            if rc1 != 0:
+                return False, f"{name}: install {bin_name} failed: {(err1 or '').strip()}"
+
+        # Provision default mineclaw.yaml & systemd unit on first install
+        if upgrade.get("config_template") == "mineclaw":
+            cfg_remote = f"{worker_dir}/mineclaw.yaml"
+            rc_c, _, _ = conn.sudo_run(f"test -f {shlex.quote(cfg_remote)}")
+            if rc_c != 0:
+                sec = secrets_manager.load_secrets()
+                tb = (sec.get("api_keys") or {}).get("toolbox_web") or {}
+                server_url = tb.get("server") or "https://byang.japaneast.cloudapp.azure.com"
+                api_key = tb.get("api_key") or ""
+                yaml_body = (
+                    f"server_url: {json.dumps(server_url)}\n"
+                    f"api_key: {json.dumps(api_key)}\n"
+                    f"verify_ssl: false\n"
+                    f"data_dir: {json.dumps(worker_dir + '/data')}\n"
+                    f"worker_name: \"Mineclaw Agent\"\n"
+                    f"heartbeat_interval_sec: 30\n"
+                    f"relay_workers: 4\n"
+                )
+                b64_yaml = __import__("base64").b64encode(yaml_body.encode("utf-8")).decode("ascii")
+                conn.sudo_run(
+                    f"echo {shlex.quote(b64_yaml)} | base64 -d > {shlex.quote(cfg_remote)} && chmod 600 {shlex.quote(cfg_remote)}"
+                )
+                info(f"{host} / {name}: created {cfg_remote}")
+
+            if manager == "systemd":
+                unit = svc.get("unit", name)
+                unit_path = f"/etc/systemd/system/{unit}.service"
+                rc_ufile, _, _ = conn.sudo_run(f"test -f {shlex.quote(unit_path)}")
+                if rc_ufile != 0:
+                    unit_body = (
+                        f"[Unit]\n"
+                        f"Description=Mineclaw Autonomous AI Agent\n"
+                        f"After=network-online.target\n"
+                        f"Wants=network-online.target\n\n"
+                        f"[Service]\n"
+                        f"Type=simple\n"
+                        f"WorkingDirectory={worker_dir}\n"
+                        f"ExecStart={worker_dir}/{bin_name} --config {cfg_remote}\n"
+                        f"Restart=always\n"
+                        f"RestartSec=5\n\n"
+                        f"[Install]\n"
+                        f"WantedBy=multi-user.target\n"
+                    )
+                    b64_unit = __import__("base64").b64encode(unit_body.encode("utf-8")).decode("ascii")
+                    conn.sudo_run(
+                        f"echo {shlex.quote(b64_unit)} | base64 -d > {shlex.quote(unit_path)} "
+                        f"&& systemctl daemon-reload && systemctl enable {shlex.quote(unit)}"
+                    )
+                    info(f"{host} / {name}: installed systemd unit {unit_path}")
+
+        if manager == "systemd":
+            unit = svc.get("unit", name)
+            rc, out, err = conn.sudo_run(f"systemctl restart {shlex.quote(unit)}")
+            if rc != 0:
+                return False, f"{name}: restart failed: {(err or out).strip()}"
+            time.sleep(2)
+            rc2, out2, _ = conn.run(f"systemctl is-active {shlex.quote(unit)}")
+            if out2.strip() != "active":
+                return False, f"{name}: not active after upgrade restart (is-active={out2.strip()})"
+            return True, f"{name}: cross-compiled ({goos}/{goarch}), installed, and restarted"
+
+        return True, f"{name}: cross-compiled ({goos}/{goarch}) and installed to {worker_dir}/{bin_name}"
+
     return False, f"{name}: unknown upgrade type {up_type!r}"
 
 

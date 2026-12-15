@@ -11,8 +11,10 @@
           "manager": "systemd",
           "unit": "toolbox",
           "upgrade": {
-            "type": "none",
-            "description": "Code updates flow through Git: push to the 'prod' branch, then on the server run 'sudo bash /opt/toolbox/redeploy.sh' (git mode pulls prod and rsyncs). Redeploy also regenerates the nginx relay locations (buffering off + 900s timeouts for /api/services/relay/ and /peer/v1/proxy/) via setup_nginx.sh. Restart-only operations (stop/start/restart) are fully supported."
+            "type": "bash",
+            "script": "redeploy.sh",
+            "args": [],
+            "description": "Code updates flow through Git: push to the 'prod' branch, then run redeploy.sh (git mode pulls prod, rsyncs to /opt/toolbox, ensures nginx covers /api/mineclaw/, and restarts gunicorn)."
           }
         },
         {
@@ -86,6 +88,21 @@
             "type": "script",
             "script": "clients/machine_agent.py",
             "description": "Upload clients/machine_agent.py to /opt/toolbox-agent/machine_agent.py (sudo), then restart toolbox-machine-agent."
+          }
+        },
+        {
+          "name": "toolbox-mineclaw",
+          "description": "Mineclaw Autonomous AI Agent (Go backend connecting via Service Discovery + Relay + P2P LLM routing)",
+          "manager": "systemd",
+          "unit": "toolbox-mineclaw",
+          "worker_dir": "/opt/toolbox-mineclaw",
+          "upgrade": {
+            "type": "go_binary",
+            "module_dir": "mineclaw",
+            "package": "./cmd/mineclaw",
+            "binary_name": "mineclaw",
+            "config_template": "mineclaw",
+            "description": "Cross-compile mineclaw/cmd/mineclaw for linux/amd64, install to /opt/toolbox-mineclaw/mineclaw, provision mineclaw.yaml & systemd unit on first run, and restart toolbox-mineclaw."
           }
         }
       ]

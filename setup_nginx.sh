@@ -229,9 +229,9 @@ server {
         expires 30d;
     }
 
-    # Reverse-channel RPC relay: workers long-poll for work and callers block on
-    # relayed LLM/RPC calls, so allow long-lived upstream responses.
-    location ~ ^/(api/services/relay/|peer/v1/proxy/) {
+    # Reverse-channel RPC relay & Mineclaw SSE/agent endpoints: allow long-lived
+    # upstream responses with proxy buffering disabled.
+    location ~ ^/(api/services/relay/|peer/v1/proxy/|api/mineclaw/) {
         proxy_pass http://unix:${SOCKET_PATH};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
