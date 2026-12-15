@@ -207,6 +207,20 @@ func (r *Runtime) PeerVerifySecret() string {
 // Register calls POST /api/services/register and stores the returned lease & peer tokens.
 func (r *Runtime) Register(ctx context.Context) error {
 	hn, _ := os.Hostname()
+	caps := make(map[string]any, len(r.cfg.Capabilities)+2)
+	for k, v := range r.cfg.Capabilities {
+		caps[k] = v
+	}
+	if _, ok := caps["transport"]; !ok {
+		transports := []string{"relay"}
+		if len(r.cfg.Endpoints) > 0 {
+			transports = []string{"p2p", "relay"}
+		}
+		caps["transport"] = transports
+	}
+	if ops := r.RegisteredOperations(); len(ops) > 0 {
+		caps["operations"] = ops
+	}
 	payload := map[string]any{
 		"worker_id":          r.cfg.WorkerID,
 		"worker_name":        r.cfg.WorkerName,
@@ -216,7 +230,7 @@ func (r *Runtime) Register(ctx context.Context) error {
 		"host_name":          hn,
 		"os_info":            OSSummary(),
 		"endpoints":          r.cfg.Endpoints,
-		"capabilities":       r.cfg.Capabilities,
+		"capabilities":       caps,
 		"worker_status":      "serving",
 		"max_concurrency":    r.cfg.MaxConcurrency,
 		"heartbeat_interval": r.cfg.HeartbeatIntervalSec,

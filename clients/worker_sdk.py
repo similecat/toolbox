@@ -736,6 +736,15 @@ class ToolboxWorkerRuntime:
             verify_ssl=verify_ssl,
             ca_cert=ca_cert,
         )
+        # Dedicated HTTP client for relay long-polling and result postback so
+        # 25s long-polls never block _heartbeat_loop on self._control._lock.
+        self._relay_control = _ControlPlaneClient(
+            server_url=self.server_url,
+            api_key=self.api_key,
+            verify_ssl=verify_ssl,
+            ca_cert=ca_cert,
+            timeout=max(15.0, self.relay_wait_sec + 15.0),
+        )
 
         # Peer discovery local cache: key=(service_type, capability) -> {etag, rev, fetched_at, peers}
         self._discovery_lock = threading.Lock()
@@ -1469,23 +1478,24 @@ class ToolboxWorkerRuntime:
             body=result.body,
         )
 
+    def _get_relay_client(self) -> Any:
+        # Use dedicated _relay_control in production so 25s long-polls never
+        # block _heartbeat_loop; fall back to _control if a test injected a
+        # custom transport on runtime._control.
+        if not isinstance(self._control, _ControlPlaneClient):
+            return self._control
+        return self._relay_control
+
     def _relay_loop(self) -> None:
         consecutive_errors = 0
         while not self._relay_stop.is_set():
             try:
-                # The control-plane client shares one keep-alive connection with
-                # a 10s socket timeout; the poll long-poll blocks server-side for
-                # relay_wait_sec, so widen the read timeout for this request only.
-                saved_timeout = self._control.timeout
-                self._control.timeout = max(saved_timeout, self.relay_wait_sec + 10.0)
-                try:
-                    code, _headers, raw_body = self._control.request(
-                        "GET",
-                        f"/api/services/relay/poll?wait_sec={int(self.relay_wait_sec)}",
-                        extra_headers=self.relay_request_headers(),
-                    )
-                finally:
-                    self._control.timeout = saved_timeout
+                relay_client = self._get_relay_client()
+                code, _headers, raw_body = relay_client.request(
+                    "GET",
+                    f"/api/services/relay/poll?wait_sec={int(self.relay_wait_sec)}",
+                    extra_headers=self.relay_request_headers(),
+                )
                 if code == 205:
                     # Lease invalidated -> re-register, then keep polling.
                     self._send_register()
@@ -1526,7 +1536,7 @@ class ToolboxWorkerRuntime:
 
                 if results:
                     try:
-                        code2, _h2, body2 = self._control.request(
+                        code2, _h2, body2 = relay_client.request(
                             "POST",
                             "/api/services/relay/result",
                             payload={"results": results},
@@ -1555,16 +1565,14 @@ class ToolboxWorkerRuntime:
 
     def poll_relay_once(self, *, wait_sec: float = 5.0) -> List[Dict[str, Any]]:
         """One synchronous relay poll+execute+postback cycle (used by tests & tools)."""
-        saved_timeout = self._control.timeout
-        self._control.timeout = max(saved_timeout, max(1, wait_sec) + 10.0)
-        try:
-            code, _headers, raw_body = self._control.request(
-                "GET",
-                f"/api/services/relay/poll?wait_sec={int(max(1, wait_sec))}",
-                extra_headers=self.relay_request_headers(),
-            )
-        finally:
-            self._control.timeout = saved_timeout
+        relay_client = self._get_relay_client()
+        if hasattr(relay_client, "timeout"):
+            relay_client.timeout = max(15.0, max(1, wait_sec) + 15.0)
+        code, _headers, raw_body = relay_client.request(
+            "GET",
+            f"/api/services/relay/poll?wait_sec={int(max(1, wait_sec))}",
+            extra_headers=self.relay_request_headers(),
+        )
         if code == 205 or code == 428:
             self._send_register()
             return []
@@ -1584,7 +1592,7 @@ class ToolboxWorkerRuntime:
                 }
             )
         if results:
-            self._control.request(
+            relay_client.request(
                 "POST",
                 "/api/services/relay/result",
                 payload={"results": results},
@@ -1647,6 +1655,7 @@ class ToolboxWorkerRuntime:
                 pass
 
         self._shutdown_p2p_server()
+        self._relay_control.close()
         self._control.close()
 
     def __enter__(self) -> "ToolboxWorkerRuntime":

@@ -617,10 +617,13 @@ def compute_worker_view(rec: Dict[str, Any], now: float) -> Dict[str, Any]:
     succ_req = int(stats.get("succeeded_requests") or 0)
     success_rate = round((succ_req / total_req) * 100.0, 2) if total_req > 0 else 100.0
 
+    caps = rec["capabilities"] if isinstance(rec["capabilities"], dict) else {}
+    transports = caps.get("transport")
+    has_relay = isinstance(transports, list) and "relay" in transports
     is_routable = (
         health_status == "healthy"
         and worker_status in ROUTABLE_PEER_STATUSES
-        and len(rec["endpoints"]) > 0
+        and (len(rec["endpoints"]) > 0 or has_relay)
     )
 
     return {
