@@ -287,24 +287,48 @@ async function openSession(id) {
   } catch (e) { alert(e.message); }
 }
 
+function formatMsgHtml(text) {
+  let html = esc(text);
+  // Markdown links [label](/api/mineclaw/artifacts/...)
+  html = html.replace(/\[([^\]]+)\]\((\/api\/mineclaw\/artifacts\/[A-Za-z0-9_-]+(?:\/download)?)\)/g,
+    (_, label, url) => `<a href="${url}" download style="color:var(--accent);text-decoration:underline;font-weight:600;">⬇ ${label}</a>`);
+  // Bare or backtick-wrapped /api/mineclaw/artifacts/<id>(/download)?
+  html = html.replace(/`?(\/api\/mineclaw\/artifacts\/([A-Za-z0-9_-]+)(?:\/download)?)`?/g,
+    (m, url, aid, offset, str) => {
+      if (offset > 6 && str.slice(offset - 6, offset) === 'href="') return m;
+      return `<a href="/api/mineclaw/artifacts/${aid}" download style="color:var(--accent);text-decoration:underline;font-weight:600;">⬇ Download (${aid})</a>`;
+    });
+  // Basic bold **text**
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  return html.replace(/\n/g, '<br>');
+}
+
 function appendMsg(role, text, trace = [], artifacts = []) {
   const box = document.getElementById('messagesBox');
   const div = document.createElement('div');
   div.className = 'msg ' + role;
-  div.innerHTML = esc(text).replace(/\n/g, '<br>');
-  if (artifacts && artifacts.length) {
+  div.innerHTML = formatMsgHtml(text);
+  const detectedIds = new Set(artifacts || []);
+  const re = /\/api\/mineclaw\/artifacts\/([A-Za-z0-9_-]+)/g;
+  let match;
+  while ((match = re.exec(String(text || ''))) !== null) {
+    detectedIds.add(match[1]);
+  }
+  if (detectedIds.size) {
     const aBar = document.createElement('div');
     aBar.style.marginTop = '8px';
     aBar.style.display = 'flex';
     aBar.style.flexWrap = 'wrap';
     aBar.style.gap = '6px';
-    artifacts.forEach(aid => {
+    detectedIds.forEach(aid => {
       const a = document.createElement('a');
       a.href = '/api/mineclaw/artifacts/' + encodeURIComponent(aid);
+      a.setAttribute('download', '');
       a.className = 'chip';
       a.style.textDecoration = 'none';
       a.style.color = 'var(--accent)';
-      a.textContent = '⬇ Download ' + aid;
+      a.style.fontWeight = '600';
+      a.textContent = '⬇ 下载文件 (' + aid + ')';
       aBar.appendChild(a);
     });
     div.appendChild(aBar);

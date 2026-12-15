@@ -383,6 +383,7 @@ def create_mineclaw_blueprint(
         return _json_no_store({"artifact": meta}, 201)
 
     @bp.route("/api/mineclaw/artifacts/<artifact_id>", methods=["GET"])
+    @bp.route("/api/mineclaw/artifacts/<artifact_id>/download", methods=["GET"])
     def api_artifact_download(artifact_id: str):
         err = _require_user()
         if err:
@@ -476,7 +477,7 @@ def create_mineclaw_blueprint(
             )
         except ValueError as exc:
             return _json_no_store({"error": str(exc)}, 413)
-        return _json_no_store({"ok": True, "artifact": meta}, 201)
+        return _json_no_store({"ok": True, "artifact_id": meta["id"], "artifact": meta}, 201)
 
     @bp.route("/api/mineclaw/worker/artifacts/<artifact_id>", methods=["GET", "HEAD"])
     @require_registered_worker(MINECLAW_SERVICE_TYPE)

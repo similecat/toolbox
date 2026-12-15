@@ -85,7 +85,7 @@ func (s *Store) RegisterLocal(ctx context.Context, userID int64, filename, mimeT
 	id := newID()
 	remoteID := ""
 	if s.runtime != nil && source == "mineclaw" {
-		if rid, err := s.uploadToToolbox(ctx, userID, filename, mimeType, localPath); err == nil && rid != "" {
+		if rid, err := s.uploadToToolbox(ctx, userID, id, filename, mimeType, localPath); err == nil && rid != "" {
 			remoteID = rid
 			id = rid
 		}
@@ -109,7 +109,7 @@ func (s *Store) RegisterLocal(ctx context.Context, userID int64, filename, mimeT
 		LocalPath:   destPath,
 		RemoteID:    remoteID,
 		Source:      source,
-		DownloadURL: fmt.Sprintf("/api/mineclaw/artifacts/%s/download", id),
+		DownloadURL: fmt.Sprintf("/api/mineclaw/artifacts/%s", id),
 		CreatedAt:   store.NowRFC3339(),
 	}
 	_, err = s.db.Exec(ctx,
@@ -371,7 +371,7 @@ func (s *Store) downloadRanged(ctx context.Context, dlURL, destPath string, tota
 	return firstErr
 }
 
-func (s *Store) uploadToToolbox(ctx context.Context, userID int64, filename, mimeType, localPath string) (string, error) {
+func (s *Store) uploadToToolbox(ctx context.Context, userID int64, artifactID, filename, mimeType, localPath string) (string, error) {
 	f, err := os.Open(localPath)
 	if err != nil {
 		return "", err
@@ -382,6 +382,9 @@ func (s *Store) uploadToToolbox(ctx context.Context, userID int64, filename, mim
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("user_id", fmt.Sprintf("%d", userID))
 	_ = mw.WriteField("mime_type", mimeType)
+	if artifactID != "" {
+		_ = mw.WriteField("artifact_id", artifactID)
+	}
 	part, err := mw.CreateFormFile("file", filepath.Base(filename))
 	if err != nil {
 		return "", err
@@ -393,8 +396,8 @@ func (s *Store) uploadToToolbox(ctx context.Context, userID int64, filename, mim
 		return "", err
 	}
 
-	url := fmt.Sprintf("%s/api/mineclaw/worker/artifacts", s.runtime.ServerURL())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &buf)
+	uploadURL := fmt.Sprintf("%s/api/mineclaw/worker/artifacts", s.runtime.ServerURL())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, &buf)
 	if err != nil {
 		return "", err
 	}
@@ -414,9 +417,15 @@ func (s *Store) uploadToToolbox(ctx context.Context, userID int64, filename, mim
 	var parsed struct {
 		ArtifactID string `json:"artifact_id"`
 		ID         string `json:"id"`
+		Artifact   struct {
+			ID string `json:"id"`
+		} `json:"artifact"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return "", err
+	}
+	if parsed.Artifact.ID != "" {
+		return parsed.Artifact.ID, nil
 	}
 	if parsed.ArtifactID != "" {
 		return parsed.ArtifactID, nil
