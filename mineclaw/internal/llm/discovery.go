@@ -19,6 +19,7 @@ type PeerDescriptor struct {
 	WorkerName    string          `json:"worker_name"`
 	ServiceType   string          `json:"service_type"`
 	MachineID     string          `json:"machine_id"`
+	HostName      string          `json:"host_name"`
 	HealthStatus  string          `json:"health_status"`
 	WorkerStatus  string          `json:"worker_status"`
 	Endpoints     []mesh.Endpoint `json:"endpoints"`

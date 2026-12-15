@@ -287,11 +287,28 @@ async function openSession(id) {
   } catch (e) { alert(e.message); }
 }
 
-function appendMsg(role, text, trace = []) {
+function appendMsg(role, text, trace = [], artifacts = []) {
   const box = document.getElementById('messagesBox');
   const div = document.createElement('div');
   div.className = 'msg ' + role;
   div.innerHTML = esc(text).replace(/\n/g, '<br>');
+  if (artifacts && artifacts.length) {
+    const aBar = document.createElement('div');
+    aBar.style.marginTop = '8px';
+    aBar.style.display = 'flex';
+    aBar.style.flexWrap = 'wrap';
+    aBar.style.gap = '6px';
+    artifacts.forEach(aid => {
+      const a = document.createElement('a');
+      a.href = '/api/mineclaw/artifacts/' + encodeURIComponent(aid);
+      a.className = 'chip';
+      a.style.textDecoration = 'none';
+      a.style.color = 'var(--accent)';
+      a.textContent = '⬇ Download ' + aid;
+      aBar.appendChild(a);
+    });
+    div.appendChild(aBar);
+  }
   if (trace && trace.length) {
     const t = document.createElement('div');
     t.className = 'tool-trace';
@@ -300,6 +317,7 @@ function appendMsg(role, text, trace = []) {
   }
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
+  return div;
 }
 
 document.getElementById('newChatBtn').onclick = () => {
@@ -344,15 +362,25 @@ async function sendMessage() {
   inp.value = '';
   pendingArtifacts = [];
   renderAttachments();
+  const thinkingEl = appendMsg('assistant', 'Thinking & running tools...');
+  thinkingEl.style.opacity = '0.7';
   try {
     const res = await api('/api/mineclaw/chat', {
       method: 'POST',
       body: { session_id: currentSessionId || '', message: text, attachments: attIds }
     });
+    thinkingEl.remove();
     currentSessionId = res.session_id;
-    appendMsg('assistant', res.reply, res.tool_trace);
-    loadSessions();
+    appendMsg('assistant', res.reply, res.tool_trace, res.artifacts);
+    await loadSessions();
   } catch (e) {
+    thinkingEl.remove();
+    try {
+      const sdata = await api('/api/mineclaw/sessions');
+      const list = sdata.sessions || [];
+      if (!currentSessionId && list.length) currentSessionId = list[0].id;
+      if (currentSessionId) await openSession(currentSessionId);
+    } catch {}
     appendMsg('assistant', 'Error: ' + e.message);
   } finally { btn.disabled = false; }
 }

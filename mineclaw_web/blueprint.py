@@ -141,7 +141,7 @@ def create_mineclaw_blueprint(
             return err
         body = request.get_json(silent=True) or {}
         payload = {**_user_ctx(), **body}
-        return _relay_call("agent.chat", payload, timeout=180.0)
+        return _relay_call("agent.chat", payload, timeout=300.0)
 
     # ------------------------------------------------------------------
     # Sessions
@@ -400,6 +400,7 @@ def create_mineclaw_blueprint(
             mimetype=meta["content_type"],
             as_attachment=True,
             download_name=meta["filename"],
+            conditional=True,
         )
         resp.headers["X-Content-Type-Options"] = "nosniff"
         return resp
@@ -477,17 +478,22 @@ def create_mineclaw_blueprint(
             return _json_no_store({"error": str(exc)}, 413)
         return _json_no_store({"ok": True, "artifact": meta}, 201)
 
-    @bp.route("/api/mineclaw/worker/artifacts/<artifact_id>", methods=["GET"])
+    @bp.route("/api/mineclaw/worker/artifacts/<artifact_id>", methods=["GET", "HEAD"])
     @require_registered_worker(MINECLAW_SERVICE_TYPE)
     def worker_artifact_download(artifact_id: str):
+        from urllib.parse import quote
         meta = get_artifact(artifact_id)
         if not meta or not os.path.isfile(meta["disk_path"]):
             return _json_no_store({"error": "Artifact not found"}, 404)
-        return send_file(
+        resp = send_file(
             meta["disk_path"],
             mimetype=meta["content_type"],
             as_attachment=True,
             download_name=meta["filename"],
+            conditional=True,
         )
+        resp.headers["X-Artifact-Filename"] = quote(str(meta["filename"]), safe="._-")
+        resp.headers["Accept-Ranges"] = "bytes"
+        return resp
 
     return bp

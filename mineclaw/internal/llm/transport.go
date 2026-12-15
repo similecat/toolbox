@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -255,11 +256,22 @@ func (t *Transport) DoChat(ctx context.Context, req ChatRequest) (*ChatResponse,
 	var lastErr error
 
 	// Phase 1: Direct P2P calls (if PreferP2P is true).
+	localHost, _ := os.Hostname()
 	if t.cfg.PreferP2P {
 		// 1a. Try llm-inference direct OpenAI endpoints.
 		for _, peer := range matchInf {
-			ranked := RankEndpoints(t.cfg.LocalMachineID, peer.MachineID, t.getWinner(peer.WorkerID), peer.Endpoints)
+			localID := t.cfg.LocalMachineID
+			peerID := peer.MachineID
+			if (localID == "" || peerID == "") && localHost != "" && strings.EqualFold(localHost, peer.HostName) {
+				localID = "host:" + strings.ToLower(localHost)
+				peerID = localID
+			}
+			ranked := RankEndpoints(localID, peerID, t.getWinner(peer.WorkerID), peer.Endpoints)
 			for _, ep := range ranked {
+				if ctx.Err() != nil {
+					t.totalErrors.Add(1)
+					return nil, ctx.Err()
+				}
 				url := ep.BaseURL() + "/v1/chat/completions"
 				if t.isCircuitOpen(url) {
 					continue
@@ -279,6 +291,10 @@ func (t *Transport) DoChat(ctx context.Context, req ChatRequest) (*ChatResponse,
 					resp.PeerID = peer.WorkerID
 					return resp, nil
 				}
+				if ctx.Err() != nil {
+					t.totalErrors.Add(1)
+					return nil, ctx.Err()
+				}
 				var apiErr *APIError
 				if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != 408 && apiErr.StatusCode != 429 {
 					t.totalErrors.Add(1)
@@ -291,8 +307,18 @@ func (t *Transport) DoChat(ctx context.Context, req ChatRequest) (*ChatResponse,
 
 		// 1b. Try llm-worker P2P RPC endpoints.
 		for _, peer := range matchWrk {
-			ranked := RankEndpoints(t.cfg.LocalMachineID, peer.MachineID, t.getWinner(peer.WorkerID), peer.Endpoints)
+			localID := t.cfg.LocalMachineID
+			peerID := peer.MachineID
+			if (localID == "" || peerID == "") && localHost != "" && strings.EqualFold(localHost, peer.HostName) {
+				localID = "host:" + strings.ToLower(localHost)
+				peerID = localID
+			}
+			ranked := RankEndpoints(localID, peerID, t.getWinner(peer.WorkerID), peer.Endpoints)
 			for _, ep := range ranked {
+				if ctx.Err() != nil {
+					t.totalErrors.Add(1)
+					return nil, ctx.Err()
+				}
 				url := ep.BaseURL() + "/peer/v1/invoke/proxy_chat"
 				if t.isCircuitOpen(url) {
 					continue
@@ -316,6 +342,10 @@ func (t *Transport) DoChat(ctx context.Context, req ChatRequest) (*ChatResponse,
 					resp.PeerID = peer.WorkerID
 					return resp, nil
 				}
+				if ctx.Err() != nil {
+					t.totalErrors.Add(1)
+					return nil, ctx.Err()
+				}
 				var apiErr *APIError
 				if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != 408 && apiErr.StatusCode != 429 {
 					t.totalErrors.Add(1)
@@ -325,6 +355,11 @@ func (t *Transport) DoChat(ctx context.Context, req ChatRequest) (*ChatResponse,
 				lastErr = err
 			}
 		}
+	}
+
+	if ctx.Err() != nil {
+		t.totalErrors.Add(1)
+		return nil, ctx.Err()
 	}
 
 	// Phase 2: Toolbox Relay Router fallback.

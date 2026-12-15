@@ -11,15 +11,18 @@ from typing import Any, Dict, Optional
 import db as job_db
 
 MAX_ARTIFACT_BYTES = 100 * 1024 * 1024  # 100 MB
-_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_UNSAFE_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
 
 def sanitize_filename(name: str) -> str:
     base = os.path.basename((name or "").replace("\\", "/")).strip()
-    base = _SAFE_NAME_RE.sub("_", base).strip("._")
-    if not base:
+    base = _UNSAFE_NAME_RE.sub("_", base).strip(" .")
+    if not base or base in (".", ".."):
         return "artifact.bin"
-    return base[:180]
+    if len(base) > 180:
+        stem, ext = os.path.splitext(base)
+        base = stem[: max(1, 180 - len(ext))] + ext
+    return base
 
 
 def artifacts_root(project_root: str) -> str:
