@@ -100,7 +100,7 @@ if systemctl is-active --quiet nginx; then
     # Ensure existing nginx site config covers /api/mineclaw/ SSE & long-running calls
     NGINX_SITE="/etc/nginx/sites-available/${APP_NAME}"
     if [[ -f "${NGINX_SITE}" ]] && grep -q 'api/services/relay/|peer/v1/proxy/)' "${NGINX_SITE}"; then
-        sed -i 's|api/services/relay/|peer/v1/proxy/)|api/services/relay/|peer/v1/proxy/|api/mineclaw/)|g' "${NGINX_SITE}"
+        sed -i 's#api/services/relay/|peer/v1/proxy/)#api/services/relay/|peer/v1/proxy/|api/mineclaw/)#g' "${NGINX_SITE}"
         info "Updated nginx site config to include /api/mineclaw/ long-polling/SSE location"
     fi
     nginx -t > /dev/null 2>&1 && systemctl reload nginx
